@@ -1,0 +1,296 @@
+using System.Runtime.InteropServices;
+using static CrossScreenDrag.NativeMethods;
+
+namespace CrossScreenDrag;
+
+/// <summary>
+/// 双屏静态全屏穿透玻璃画布：
+/// 左、右屏各预创建一块静止不动的透明穿透 DWM 画布（外侧非中缝边外扩 1px 以规避 Windows 全屏独占游戏检测）。
+/// 拖动过程中【零窗口 Resize】，每帧仅向 DWM 提交两次 DwmUpdateThumbnailProperties（耗时 < 0.08ms）。
+/// </summary>
+internal sealed class GhostOverlayCanvas : IDisposable
+{
+    public const string CanvasClassName = "CrossScreenDrag_GlassCanvas_V2";
+
+    private readonly MonitorMapper _mapper;
+    private nint _leftHwnd;
+    private nint _rightHwnd;
+    private RECT _leftCanvasBounds;
+    private RECT _rightCanvasBounds;
+
+    private nint _leftThumb;
+    private nint _rightThumb;
+    private bool _sessionActive;
+
+    public nint LeftCanvasHwnd => _leftHwnd;
+    public nint RightCanvasHwnd => _rightHwnd;
+
+    public GhostOverlayCanvas(MonitorMapper mapper, WndProcDelegate sharedWndProc)
+    {
+        _mapper = mapper;
+
+        nint hInst = GetModuleHandleW(null);
+        var wc = new WNDCLASSEXW
+        {
+            cbSize = (uint)Marshal.SizeOf<WNDCLASSEXW>(),
+            style = 0,
+            lpfnWndProc = Marshal.GetFunctionPointerForDelegate(sharedWndProc),
+            hInstance = hInst,
+            hbrBackground = GetStockObject(BLACK_BRUSH),
+            lpszClassName = CanvasClassName
+        };
+        RegisterClassExW(ref wc);
+
+        RebuildCanvases();
+    }
+
+    public void RebuildCanvases()
+    {
+        EndSession();
+        DestroyCanvases();
+
+        // 左屏画布：左外侧外扩 1px (Width+1 防止触发 Windows 全屏通知免打扰/任务栏隐藏)，右边界严格对齐中缝 SeamPixelX
+        _leftCanvasBounds = new RECT
+        {
+            Left = _mapper.Left.Bounds.Left - 1,
+            Top = _mapper.Left.Bounds.Top,
+            Right = _mapper.Left.Bounds.Right,
+            Bottom = _mapper.Left.Bounds.Bottom
+        };
+        _leftHwnd = CreateGlassWindow(_leftCanvasBounds);
+
+        if (_mapper.IsDualMonitor)
+        {
+            // 右屏画布：左边界严格对齐中缝 SeamPixelX，右外侧外扩 1px
+            _rightCanvasBounds = new RECT
+            {
+                Left = _mapper.Right.Bounds.Left,
+                Top = _mapper.Right.Bounds.Top,
+                Right = _mapper.Right.Bounds.Right + 1,
+                Bottom = _mapper.Right.Bounds.Bottom
+            };
+            _rightHwnd = CreateGlassWindow(_rightCanvasBounds);
+        }
+    }
+
+    private static nint CreateGlassWindow(RECT bounds)
+    {
+        nint hInst = GetModuleHandleW(null);
+        uint exStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+        nint hwnd = CreateWindowExW(
+            exStyle,
+            CanvasClassName,
+            "CrossScreenGhostCanvas",
+            WS_POPUP,
+            bounds.Left,
+            bounds.Top,
+            Math.Max(1, bounds.Width),
+            Math.Max(1, bounds.Height),
+            0,
+            0,
+            hInst,
+            0);
+
+        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+
+        int cornerPref = DWMWCP_DONOTROUND;
+        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPref, sizeof(int));
+
+        uint borderNone = DWMWA_COLOR_NONE;
+        DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref borderNone, sizeof(uint));
+
+        var margins = new MARGINS { cxLeftWidth = -1, cxRightWidth = -1, cyTopHeight = -1, cyBottomHeight = -1 };
+        DwmExtendFrameIntoClientArea(hwnd, ref margins);
+
+        return hwnd;
+    }
+
+    public bool BeginSession(nint targetHwnd)
+    {
+        EndSession();
+
+        if (_leftHwnd == 0)
+            return false;
+
+        int hrL = DwmRegisterThumbnail(_leftHwnd, targetHwnd, out _leftThumb);
+        if (hrL != 0 || _leftThumb == 0)
+        {
+            EndSession();
+            return false;
+        }
+
+        if (_rightHwnd != 0)
+        {
+            int hrR = DwmRegisterThumbnail(_rightHwnd, targetHwnd, out _rightThumb);
+            if (hrR != 0 || _rightThumb == 0)
+            {
+                EndSession();
+                return false;
+            }
+        }
+
+        _sessionActive = true;
+        SetWindowPos(_leftHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if (_rightHwnd != 0)
+        {
+            SetWindowPos(_rightHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+
+        return true;
+    }
+
+    public void UpdateSlices(
+        nint targetHwnd,
+        RECT liveRawRect,
+        RECT liveVisRect,
+        bool hasLeft,
+        RECT leftScreenRect,
+        double leftFrac0,
+        double leftFrac1,
+        bool hasRight,
+        RECT rightScreenRect,
+        double rightFrac0,
+        double rightFrac1)
+    {
+        if (!_sessionActive || _leftThumb == 0)
+            return;
+
+        DwmQueryThumbnailSourceSize(_leftThumb, out SIZE srcSize);
+        if (srcSize.cx <= 0 || srcSize.cy <= 0)
+            return;
+
+        // 按实时 DWM 纹理尺寸比例动态换算可见边框裁剪量（彻底消除跨屏中途 WM_DPICHANGED 那 1 帧的尺寸竞争）
+        int insetL = 0, insetT = 0, visW = srcSize.cx, visH = srcSize.cy;
+        if (liveRawRect.Width > 0 && liveRawRect.Height > 0)
+        {
+            double ratioX = (double)srcSize.cx / liveRawRect.Width;
+            double ratioY = (double)srcSize.cy / liveRawRect.Height;
+            insetL = Math.Max(0, (int)Math.Round((liveVisRect.Left - liveRawRect.Left) * ratioX));
+            insetT = Math.Max(0, (int)Math.Round((liveVisRect.Top - liveRawRect.Top) * ratioY));
+            visW = Math.Clamp((int)Math.Round(liveVisRect.Width * ratioX), 1, srcSize.cx - insetL);
+            visH = Math.Clamp((int)Math.Round(liveVisRect.Height * ratioY), 1, srcSize.cy - insetT);
+        }
+
+        // 更新左屏缩略图切片
+        {
+            var propsL = BuildThumbProps(
+                hasLeft,
+                leftScreenRect,
+                _leftCanvasBounds,
+                insetL,
+                insetT,
+                visW,
+                visH,
+                leftFrac0,
+                leftFrac1);
+            DwmUpdateThumbnailProperties(_leftThumb, ref propsL);
+        }
+
+        // 更新右屏缩略图切片
+        if (_rightThumb != 0)
+        {
+            var propsR = BuildThumbProps(
+                hasRight,
+                rightScreenRect,
+                _rightCanvasBounds,
+                insetL,
+                insetT,
+                visW,
+                visH,
+                rightFrac0,
+                rightFrac1);
+            DwmUpdateThumbnailProperties(_rightThumb, ref propsR);
+        }
+    }
+
+    private static DWM_THUMBNAIL_PROPERTIES BuildThumbProps(
+        bool visible,
+        RECT screenDest,
+        RECT canvasBounds,
+        int insetL,
+        int insetT,
+        int visW,
+        int visH,
+        double frac0,
+        double frac1)
+    {
+        if (!visible || frac1 <= frac0)
+        {
+            return new DWM_THUMBNAIL_PROPERTIES
+            {
+                dwFlags = DWM_TNP_VISIBLE,
+                fVisible = 0
+            };
+        }
+
+        int srcX0 = insetL + (int)Math.Round(visW * frac0);
+        int srcX1 = insetL + (int)Math.Round(visW * frac1);
+        if (srcX1 <= srcX0)
+            srcX1 = srcX0 + 1;
+
+        var clientDest = new RECT
+        {
+            Left = screenDest.Left - canvasBounds.Left,
+            Top = screenDest.Top - canvasBounds.Top,
+            Right = screenDest.Right - canvasBounds.Left,
+            Bottom = screenDest.Bottom - canvasBounds.Top
+        };
+
+        return new DWM_THUMBNAIL_PROPERTIES
+        {
+            dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY,
+            rcDestination = clientDest,
+            rcSource = new RECT
+            {
+                Left = srcX0,
+                Top = insetT,
+                Right = srcX1,
+                Bottom = insetT + visH
+            },
+            opacity = 255,
+            fVisible = 1,
+            fSourceClientAreaOnly = 0
+        };
+    }
+
+    public void EndSession()
+    {
+        _sessionActive = false;
+
+        if (_leftThumb != 0)
+        {
+            DwmUnregisterThumbnail(_leftThumb);
+            _leftThumb = 0;
+        }
+        if (_rightThumb != 0)
+        {
+            DwmUnregisterThumbnail(_rightThumb);
+            _rightThumb = 0;
+        }
+
+        if (_leftHwnd != 0)
+            ShowWindow(_leftHwnd, SW_HIDE);
+        if (_rightHwnd != 0)
+            ShowWindow(_rightHwnd, SW_HIDE);
+    }
+
+    private void DestroyCanvases()
+    {
+        if (_leftHwnd != 0)
+        {
+            DestroyWindow(_leftHwnd);
+            _leftHwnd = 0;
+        }
+        if (_rightHwnd != 0)
+        {
+            DestroyWindow(_rightHwnd);
+            _rightHwnd = 0;
+        }
+    }
+
+    public void Dispose()
+    {
+        EndSession();
+        DestroyCanvases();
+    }
+}
