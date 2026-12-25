@@ -238,6 +238,20 @@ internal static class NativeMethods
     [DllImport("user32.dll")]
     public static extern bool SetProcessDpiAwarenessContext(nint value);
 
+    internal enum DpiAwareness { Invalid = -1, Unaware, System, PerMonitor }
+
+    [DllImport("user32.dll")]
+    public static extern nint GetWindowDpiAwarenessContext(nint hwnd);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetDpiForWindow(nint hwnd);
+
+    [DllImport("user32.dll")]
+    public static extern nint SetThreadDpiAwarenessContext(nint context);
+
+    [DllImport("user32.dll")]
+    public static extern DpiAwareness GetAwarenessFromDpiAwarenessContext(nint context);
+
     [DllImport("user32.dll")]
     public static extern bool EnumDisplayMonitors(nint hdc, nint lprcClip, MonitorEnumProc lpfnEnum, nint dwData);
 
@@ -292,7 +306,7 @@ internal static class NativeMethods
     [DllImport("user32.dll")]
     public static extern bool GetCursorPos(out POINT lpPoint);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     public static extern bool SetCursorPos(int X, int Y);
 
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
@@ -334,12 +348,6 @@ internal static class NativeMethods
 
     [DllImport("user32.dll")]
     public static extern bool UnhookWinEvent(nint hWinEventHook);
-
-    [DllImport("user32.dll")]
-    public static extern nuint SetTimer(nint hWnd, nuint nIDEvent, uint uElapse, nint lpTimerFunc);
-
-    [DllImport("user32.dll")]
-    public static extern bool KillTimer(nint hWnd, nuint uIDEvent);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern ushort RegisterClassExW(ref WNDCLASSEXW lpwcx);

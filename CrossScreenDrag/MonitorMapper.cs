@@ -41,11 +41,21 @@ internal sealed class MonitorMapper
     public const double UnitWidth = 2560.0;
     public const double UnitHeight = 1440.0;
     public const double SeamUnifiedX = UnitWidth;
+    // 27 英寸 16:9 屏上，每毫米对应的统一坐标单位。正偏移表示右屏实物更低。
+    internal static readonly double UnitsPerMm = Math.Sqrt(UnitWidth * UnitWidth + UnitHeight * UnitHeight) / (27 * 25.4);
+    public double RightOriginX { get; private set; } = UnitWidth;
+    public double RightOriginY { get; private set; }
+    public void Calibrate(Preferences settings)
+    {
+        RightOriginX = UnitWidth + settings.GapMm * UnitsPerMm;
+        RightOriginY = settings.OffsetMm * UnitsPerMm;
+    }
 
     public MonitorDesc Left { get; private set; } = null!;
     public MonitorDesc Right { get; private set; } = null!;
     public IReadOnlyList<MonitorDesc> All { get; private set; } = Array.Empty<MonitorDesc>();
-    public bool IsDualMonitor => All.Count >= 2 && Left.Handle != Right.Handle;
+    public bool IsDualMonitor => All.Count == 2 && Left.Bounds.Right == Right.Bounds.Left &&
+        Math.Max(Left.Bounds.Top, Right.Bounds.Top) < Math.Min(Left.Bounds.Bottom, Right.Bounds.Bottom);
 
     public int SeamPixelX => Left.Bounds.Right;
 
@@ -86,8 +96,7 @@ internal sealed class MonitorMapper
             return true;
         }, 0);
 
-        if (list.Count == 0)
-            return false;
+        if (list.Count == 0) { All = list; return false; }
 
         var ordered = list.OrderBy(m => m.Bounds.Left).ToList();
         All = ordered;
@@ -113,7 +122,7 @@ internal sealed class MonitorMapper
         POINT curPx,
         POINT prevPx,
         ref ScreenSide trackedSide,
-        out bool warped)
+        out bool warped, bool simulate = false)
     {
         warped = false;
         if (!IsDualMonitor)
@@ -121,48 +130,25 @@ internal sealed class MonitorMapper
 
         int seamX = SeamPixelX;
 
-        if (trackedSide == ScreenSide.Left)
-        {
-            bool normalCrossRight = curPx.X >= seamX;
-            // 处理左屏顶部(Y < Right.Top)或底部(Y >= Right.Bottom)向右拖动撞到 X = seamX - 1 隐形墙的情况
-            bool deadWallHitRight = (curPx.Y < Right.Bounds.Top || curPx.Y >= Right.Bounds.Bottom)
-                                    && curPx.X >= seamX - 1
-                                    && prevPx.X < seamX - 1;
+        bool fromLeft = trackedSide == ScreenSide.Left;
+        bool wall = fromLeft && curPx.X == seamX - 1 && prevPx.X < curPx.X
+                    && (curPx.Y < Right.Bounds.Top || curPx.Y >= Right.Bounds.Bottom);
+        var actualSide = GetSideForPixelX(curPx.X);
+        if (!wall && actualSide == trackedSide) return curPx;
 
-            if (normalCrossRight || deadWallHitRight)
-            {
-                // 关键：使用跨缝前仍在左屏坐标系中的 prevPx.Y，避免与 Win11 自带「跨显示器轻松移动光标」发生二次重映射导致 Y 偏移
-                int srcY = prevPx.X < seamX ? prevPx.Y : curPx.Y;
-                double normY = Math.Clamp((srcY - Left.Bounds.Top) / (double)Left.Bounds.Height, 0.0, 1.0);
-                int newY = Right.Bounds.Top + (int)Math.Round(normY * (Right.Bounds.Height - 1));
-                newY = Math.Clamp(newY, Right.Bounds.Top, Right.Bounds.Bottom - 1);
-                int newX = Math.Max(seamX + 3, curPx.X); // 3px 滞回防慢速抖动
-
-                SetCursorPos(newX, newY);
-                trackedSide = ScreenSide.Right;
-                warped = true;
-                return new POINT { X = newX, Y = newY };
-            }
-        }
-        else // trackedSide == ScreenSide.Right
-        {
-            if (curPx.X < seamX)
-            {
-                // 关键：使用跨缝前仍在右屏坐标系中的 prevPx.Y
-                int srcY = prevPx.X >= seamX ? prevPx.Y : curPx.Y;
-                double normY = Math.Clamp((srcY - Right.Bounds.Top) / (double)Right.Bounds.Height, 0.0, 1.0);
-                int newY = Left.Bounds.Top + (int)Math.Round(normY * (Left.Bounds.Height - 1));
-                newY = Math.Clamp(newY, Left.Bounds.Top, Left.Bounds.Bottom - 1);
-                int newX = Math.Min(seamX - 4, curPx.X); // 3px 滞回防慢速抖动
-
-                SetCursorPos(newX, newY);
-                trackedSide = ScreenSide.Left;
-                warped = true;
-                return new POINT { X = newX, Y = newY };
-            }
-        }
-
-        return curPx;
+        // 重叠区里 Windows 保留桌面 Y，沿用本次采样才不会丢掉斜拖的纵向位移。
+        // 从盲区跳入另一屏时 Windows 可能已经推过光标，只有此时回退到源屏样本。
+        var source = fromLeft ? Left.Bounds : Right.Bounds;
+        var target = fromLeft ? Right.Bounds : Left.Bounds;
+        bool pushed = !wall && GetSideForPixelX(prevPx.X) == trackedSide &&
+            (prevPx.Y < target.Top || prevPx.Y >= target.Bottom);
+        int srcY = pushed ? prevPx.Y : curPx.Y;
+        double ratio = (srcY - source.Top) / (double)source.Height + (fromLeft ? -RightOriginY : RightOriginY) / UnitHeight;
+        int y = Math.Clamp(target.Top + (int)Math.Round(ratio * target.Height), target.Top, target.Bottom - 1);
+        int x = wall ? seamX : curPx.X;
+        warped = simulate || SetCursorPos(x, y);
+        trackedSide = warped ? GetSideForPixelX(x) : actualSide;
+        return warped ? new POINT { X = x, Y = y } : curPx;
     }
 
     public (double X, double Y) CursorPixelToUnified(POINT pt, ScreenSide side)
@@ -175,8 +161,8 @@ internal sealed class MonitorMapper
         }
         else
         {
-            double ux = SeamUnifiedX + (pt.X - Right.Bounds.Left) / RightScaleX;
-            double uy = (pt.Y - Right.Bounds.Top) / RightScaleY;
+            double ux = RightOriginX + (pt.X - Right.Bounds.Left) / RightScaleX;
+            double uy = RightOriginY + (pt.Y - Right.Bounds.Top) / RightScaleY;
             return (ux, uy);
         }
     }
@@ -191,7 +177,7 @@ internal sealed class MonitorMapper
     public bool TouchesSeam(UnifiedRect ghost, double marginUnified = 6.0)
     {
         return IsDualMonitor
-               && ghost.Left < SeamUnifiedX + marginUnified
+               && ghost.Left < RightOriginX + marginUnified
                && ghost.Right > SeamUnifiedX - marginUnified;
     }
 
@@ -245,9 +231,9 @@ internal sealed class MonitorMapper
         }
 
         // 右屏切片：仅在中缝 X_unified = 2560 处精确截断
-        if (IsDualMonitor && ghost.Right > SeamUnifiedX)
+        if (IsDualMonitor && ghost.Right > RightOriginX)
         {
-            double u0 = Math.Max(SeamUnifiedX, ghost.Left);
+            double u0 = Math.Max(RightOriginX, ghost.Left);
             double u1 = ghost.Right;
             if (u1 > u0)
             {
@@ -255,12 +241,10 @@ internal sealed class MonitorMapper
                 rightFrac1 = 1.0;
                 rightScreenRect = new RECT
                 {
-                    Left = u0 <= SeamUnifiedX
-                        ? SeamPixelX
-                        : Right.Bounds.Left + (int)Math.Round((u0 - SeamUnifiedX) * RightScaleX),
-                    Top = Right.Bounds.Top + (int)Math.Round(ghost.Top * RightScaleY),
-                    Right = Right.Bounds.Left + (int)Math.Round((u1 - SeamUnifiedX) * RightScaleX),
-                    Bottom = Right.Bounds.Top + (int)Math.Round(ghost.Bottom * RightScaleY)
+                    Left = Right.Bounds.Left + (int)Math.Round((u0 - RightOriginX) * RightScaleX),
+                    Top = Right.Bounds.Top + (int)Math.Round((ghost.Top - RightOriginY) * RightScaleY),
+                    Right = Right.Bounds.Left + (int)Math.Round((u1 - RightOriginX) * RightScaleX),
+                    Bottom = Right.Bounds.Top + (int)Math.Round((ghost.Bottom - RightOriginY) * RightScaleY)
                 };
                 hasRight = rightScreenRect.Width > 0 && rightScreenRect.Height > 0;
             }
@@ -272,7 +256,7 @@ internal sealed class MonitorMapper
     /// </summary>
     public (MonitorDesc TargetMonitor, ScreenSide Side, RECT TargetVisibleRect) ComputeLandingVisibleRect(UnifiedRect ghost)
     {
-        if (!IsDualMonitor || ghost.CenterX < SeamUnifiedX)
+        if (!IsDualMonitor || ghost.CenterX < (SeamUnifiedX + RightOriginX) / 2)
         {
             int w = (int)Math.Round(ghost.Width * LeftScaleX);
             int h = (int)Math.Round(ghost.Height * LeftScaleY);
@@ -292,8 +276,8 @@ internal sealed class MonitorMapper
         {
             int w = (int)Math.Round(ghost.Width * RightScaleX);
             int h = (int)Math.Round(ghost.Height * RightScaleY);
-            int left = Right.Bounds.Left + (int)Math.Round((ghost.Left - SeamUnifiedX) * RightScaleX);
-            int top = Right.Bounds.Top + (int)Math.Round(ghost.Top * RightScaleY);
+            int left = Right.Bounds.Left + (int)Math.Round((ghost.Left - RightOriginX) * RightScaleX);
+            int top = Right.Bounds.Top + (int)Math.Round((ghost.Top - RightOriginY) * RightScaleY);
 
             // 若松手时窗口仍骑在中缝上，将其干净贴齐到主落位屏（右屏）一侧
             if (left < Right.Bounds.Left)

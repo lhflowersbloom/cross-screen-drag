@@ -5,6 +5,7 @@ namespace CrossScreenDrag;
 internal sealed class WindowSnapshot
 {
     public required nint Hwnd { get; init; }
+    public required uint ProcessId { get; init; }
     public required RECT InitialRawRect { get; init; }
     public required nint OriginalExStyle { get; init; }
     public required bool HadLayeredFlag { get; init; }
@@ -95,9 +96,11 @@ internal static class SafetyGuard
                     }
                 }
 
+                GetWindowThreadProcessId(hwnd, out uint pid);
                 snap = new WindowSnapshot
                 {
                     Hwnd = hwnd,
+                    ProcessId = pid,
                     InitialRawRect = rawRect,
                     OriginalExStyle = exStyle,
                     HadLayeredFlag = hadLayered,
@@ -155,14 +158,13 @@ internal static class SafetyGuard
             cleanups = EmergencyCleanups.ToList();
         }
 
-        foreach (var cleanup in cleanups)
-        {
-            try { cleanup(); } catch { /* ignore */ }
-        }
-
         foreach (var snap in toRestore)
         {
             RestoreSnapshotInternal(snap, revertPosition);
+        }
+        foreach (var cleanup in cleanups)
+        {
+            try { cleanup(); } catch { /* ignore */ }
         }
 
         if (toRestore.Count > 0)
@@ -178,8 +180,8 @@ internal static class SafetyGuard
             if (!IsWindow(snap.Hwnd))
                 return;
 
-            int uncloak = 0;
-            DwmSetWindowAttribute(snap.Hwnd, DWMWA_CLOAK, ref uncloak, sizeof(int));
+            GetWindowThreadProcessId(snap.Hwnd, out uint pid);
+            if (pid != snap.ProcessId) return;
 
             if (revertPosition)
             {
@@ -209,7 +211,8 @@ internal static class SafetyGuard
                 else
                 {
                     SetLayeredWindowAttributes(snap.Hwnd, 0, 255, LWA_ALPHA);
-                    SetWindowLongPtr(snap.Hwnd, GWL_EXSTYLE, snap.OriginalExStyle);
+                    var current = GetWindowLongPtr(snap.Hwnd, GWL_EXSTYLE);
+                    SetWindowLongPtr(snap.Hwnd, GWL_EXSTYLE, current & ~(nint)WS_EX_LAYERED);
                 }
             }
 

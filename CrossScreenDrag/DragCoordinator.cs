@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using static CrossScreenDrag.NativeMethods;
+using Timer = System.Threading.Timer;
 
 namespace CrossScreenDrag;
 
@@ -16,11 +17,13 @@ internal enum DragMode
 internal sealed class DragSession
 {
     public required nint Hwnd { get; init; }
+    public required DpiAwareness Awareness { get; init; }
     public DragMode Mode { get; set; } = DragMode.Undetermined;
     public bool WasZoomed { get; set; }
     public bool HadUnsnapSizeChange { get; set; }
     public int ConsecutiveResizeFrames { get; set; }
     public bool StartedNearBorder { get; init; }
+    public bool StartedSnapped { get; init; }
 
     public RECT PrevRawRect { get; set; }
     public nint PrevMonitorHandle { get; set; }
@@ -31,6 +34,7 @@ internal sealed class DragSession
     public double GrabRatioY { get; set; }
     public double LockedUnifiedW { get; set; }
     public double LockedUnifiedH { get; set; }
+    public SIZE NativeSize { get; set; }
 
     public bool ProxyActive { get; set; }
     public UnifiedRect LastGhostRect { get; set; }
@@ -50,9 +54,37 @@ internal sealed class DragSession
 internal sealed class DragCoordinator : IDisposable
 {
     private const int EmergencyHotkeyId = 0x5201;
-    private const nuint DragTickTimerId = 0x2001;
+    private const uint DragTickMessage = WM_APP_INVOKE + 1;
 
     private readonly MonitorMapper _mapper;
+    private Preferences _settings = new();
+    private bool _paused;
+    private const uint RefreshMessage = WM_APP_INVOKE + 2;
+    private bool _refreshPending;
+
+    public void Configure(Preferences settings, bool paused) => Invoke(() =>
+    {
+        if (_session != null) AbortCurrentSession("SettingsChanged");
+        _paused = paused;
+        _settings = settings;
+        _mapper.Calibrate(settings);
+    });
+
+    public void RefreshScreens() => Invoke(RebuildDisplays);
+
+    private void RebuildDisplays()
+    {
+        AbortCurrentSession("DisplayChange");
+        if (_mapper.Refresh()) _canvas?.RebuildCanvases();
+        _refreshPending = false;
+        DisplaysChanged?.Invoke();
+    }
+    public event Action? DisplaysChanged;
+    private readonly bool _trace;
+    private readonly bool _selfTest;
+    internal POINT TestCursor;
+    internal nint InputTestWindow { get; set; }
+    internal DragSession? ActiveDrag => _session;
     private readonly Thread _uiThread;
     private readonly ManualResetEventSlim _readyEvent = new(false);
     private readonly ConcurrentQueue<Action> _pendingActions = new();
@@ -65,7 +97,9 @@ internal sealed class DragCoordinator : IDisposable
     private nint _hookMoveSize;
     private nint _hookLocation;
     private nint _hookDestroy;
-    private bool _timerRunning;
+    private Timer? _dragTimer;
+    private int _tickPending;
+    internal Action? FrameSubmitted { get; set; }
     private volatile bool _loopRunning;
     private volatile bool _disposed;
     private DragSession? _session;
@@ -73,9 +107,11 @@ internal sealed class DragCoordinator : IDisposable
     public bool HotkeyRegistered { get; private set; }
     public bool HooksInstalled { get; private set; }
 
-    public DragCoordinator(MonitorMapper mapper)
+    public DragCoordinator(MonitorMapper mapper, bool trace = false, bool selfTest = false)
     {
         _mapper = mapper;
+        _trace = trace;
+        _selfTest = selfTest;
         _uiThread = new Thread(UiLoop)
         {
             IsBackground = true,
@@ -107,7 +143,7 @@ internal sealed class DragCoordinator : IDisposable
 
         uint hookFlags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         _hookMoveSize = SetWinEventHook(
-            EVENT_SYSTEM_CAPTUREEND,
+            EVENT_SYSTEM_MOVESIZESTART,
             EVENT_SYSTEM_MOVESIZEEND,
             0,
             _winEventDelegate,
@@ -115,25 +151,8 @@ internal sealed class DragCoordinator : IDisposable
             0,
             hookFlags);
 
-        _hookLocation = SetWinEventHook(
-            EVENT_OBJECT_LOCATIONCHANGE,
-            EVENT_OBJECT_LOCATIONCHANGE,
-            0,
-            _winEventDelegate,
-            0,
-            0,
-            hookFlags);
-
-        _hookDestroy = SetWinEventHook(
-            EVENT_OBJECT_DESTROY,
-            EVENT_OBJECT_DESTROY,
-            0,
-            _winEventDelegate,
-            0,
-            0,
-            hookFlags);
-
-        HooksInstalled = _hookMoveSize != 0 && _hookLocation != 0;
+        // 空闲时不订阅全桌面的窗口位置变化。拖动期再监听目标进程，定时器也会检查窗口有效性。
+        HooksInstalled = _hookMoveSize != 0;
         _loopRunning = true;
         _readyEvent.Set();
 
@@ -150,6 +169,19 @@ internal sealed class DragCoordinator : IDisposable
                     _disposed = true;
                     SafetyGuard.RestoreAll("GlobalHotkey Ctrl+Alt+Shift+Q", revertPosition: false);
                     Environment.Exit(0);
+                }
+
+                if (msg.hwnd == 0 && msg.message == RefreshMessage)
+                {
+                    RebuildDisplays();
+                    continue;
+                }
+
+                if (msg.hwnd == 0 && msg.message == DragTickMessage)
+                {
+                    Interlocked.Exchange(ref _tickPending, 0);
+                    if (_dragTimer != null) OnDragStep();
+                    continue;
                 }
 
                 if (msg.hwnd == 0 && msg.message == WM_APP_INVOKE)
@@ -170,8 +202,6 @@ internal sealed class DragCoordinator : IDisposable
             _loopRunning = false;
             StopDragTimer();
             if (_hookMoveSize != 0) UnhookWinEvent(_hookMoveSize);
-            if (_hookLocation != 0) UnhookWinEvent(_hookLocation);
-            if (_hookDestroy != 0) UnhookWinEvent(_hookDestroy);
             if (HotkeyRegistered) UnregisterHotKey(0, EmergencyHotkeyId);
             _canvas?.Dispose();
         }
@@ -179,18 +209,10 @@ internal sealed class DragCoordinator : IDisposable
 
     private nint CanvasWndProc(nint hWnd, uint msg, nuint wParam, nint lParam)
     {
-        if (msg == WM_TIMER && wParam == DragTickTimerId)
+        if (msg is WM_DISPLAYCHANGE or 0x02E0 /* WM_DPICHANGED */ && _canvas != null &&
+            (hWnd == _canvas.LeftCanvasHwnd || hWnd == _canvas.RightCanvasHwnd))
         {
-            OnDragStep();
-            return 0;
-        }
-
-        if (msg == WM_DISPLAYCHANGE && _canvas != null && hWnd == _canvas.LeftCanvasHwnd)
-        {
-            Console.WriteLine("[显示器变更] 检测到分辨率/DPI布局变化，正在刷新双屏映射与玻璃画布...");
-            AbortCurrentSession("DisplayChange");
-            _mapper.Refresh();
-            _canvas.RebuildCanvases();
+            if (!_refreshPending) _refreshPending = PostThreadMessageW(_uiThreadId, RefreshMessage, 0, 0);
             return 0;
         }
 
@@ -206,7 +228,7 @@ internal sealed class DragCoordinator : IDisposable
         uint dwEventThread,
         uint dwmsEventTime)
     {
-        if (hwnd == 0)
+        if (_paused || hwnd == 0 || (_selfTest && hwnd != InputTestWindow))
             return;
 
         switch (eventType)
@@ -225,13 +247,13 @@ internal sealed class DragCoordinator : IDisposable
             case EVENT_SYSTEM_MOVESIZEEND:
                 if (_session != null && hwnd == _session.Hwnd)
                 {
+                    if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0)
+                    {
+                        AbortCurrentSession("Escape");
+                        break;
+                    }
                     FinalizeSession("EVENT_SYSTEM_MOVESIZEEND");
                 }
-                break;
-
-            case EVENT_SYSTEM_CAPTUREEND:
-                // 注意：CAPTUREEND 通常早于 MOVESIZEEND 触发，不能立刻落位以免与系统模态拖动收尾冲突；
-                // 此处仅做状态记录，统一交给 MOVESIZEEND 或 90ms MouseUpWatchdog 安全收尾。
                 break;
 
             case EVENT_OBJECT_DESTROY:
@@ -250,21 +272,27 @@ internal sealed class DragCoordinator : IDisposable
             FinalizeSession("NewDragSupersedingOld");
         }
 
-        if (!IsEligibleTopLevelWindow(hwnd))
+        if (_paused || !_mapper.IsDualMonitor || !IsEligibleTopLevelWindow(hwnd))
             return;
 
-        GetWindowRect(hwnd, out RECT rawRect);
+        if (!GetWindowRect(hwnd, out RECT rawRect) || rawRect.Width <= 0 || rawRect.Height <= 0) return;
         GetVisibleRect(hwnd, rawRect, out RECT visRect);
-        GetCursorPos(out POINT cursorPx);
+        POINT cursorPx = TestCursor;
+        if (!simulatedTest && (!GetCursorPos(out cursorPx) ||
+            ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000) == 0)) return;
 
         bool wasZoomed = IsZoomed(hwnd);
+        var work = _mapper.FindMonitorForWindow(hwnd).WorkArea;
         bool nearBorder = !wasZoomed && IsPointNearResizeBorder(cursorPx, visRect, marginPx: 10);
 
         var session = new DragSession
         {
             Hwnd = hwnd,
+            Awareness = GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd)),
             WasZoomed = wasZoomed,
             StartedNearBorder = nearBorder,
+            StartedSnapped = (Math.Abs(visRect.Top - work.Top) <= 16 || Math.Abs(visRect.Bottom - work.Bottom) <= 16)
+                && (Math.Abs(visRect.Left - work.Left) <= 16 || Math.Abs(visRect.Right - work.Right) <= 16 || Math.Abs(visRect.Height - work.Height) <= 16),
             PrevRawRect = rawRect,
             PrevMonitorHandle = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
             PrevCursorPx = cursorPx,
@@ -284,6 +312,12 @@ internal sealed class DragCoordinator : IDisposable
         _session = session;
         if (!simulatedTest)
         {
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid != 0)
+            {
+                _hookLocation = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, 0, _winEventDelegate!, pid, 0, WINEVENT_OUTOFCONTEXT);
+                _hookDestroy = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, 0, _winEventDelegate!, pid, 0, WINEVENT_OUTOFCONTEXT);
+            }
             StartDragTimer();
         }
     }
@@ -291,6 +325,20 @@ internal sealed class DragCoordinator : IDisposable
     private void CaptureAnchor(DragSession session, RECT visRect, POINT cursorPx)
     {
         var srcMon = _mapper.FindMonitorForWindow(session.Hwnd);
+        if (_trace) Console.WriteLine($"[锚点] {srcMon.DeviceName} {visRect} cursor={cursorPx.X},{cursorPx.Y} unsnap={session.HadUnsnapSizeChange}");
+        if (session.Awareness is DpiAwareness.System or DpiAwareness.Unaware)
+        {
+            // 起拖时 System 上下文读回的尺寸可能仍是右屏物理像素。使用 PMv2 物理矩形与源屏 DPI 明确换算。
+            uint dpi = GetDpiForWindow(session.Hwnd);
+            if (dpi > 0 && srcMon.DpiX > 0 && srcMon.DpiY > 0 && GetWindowRect(session.Hwnd, out var raw))
+            {
+                session.NativeSize = new SIZE
+                {
+                    cx = (int)Math.Round(raw.Width * (double)dpi / srcMon.DpiX),
+                    cy = (int)Math.Round(raw.Height * (double)dpi / srcMon.DpiY)
+                };
+            }
+        }
         var (uW, uH) = _mapper.WindowSizeToUnified(visRect, srcMon);
         session.LockedUnifiedW = Math.Max(60, uW);
         session.LockedUnifiedH = Math.Max(40, uH);
@@ -362,9 +410,15 @@ internal sealed class DragCoordinator : IDisposable
             return;
         }
 
-        GetWindowRect(s.Hwnd, out RECT curRaw);
-        GetVisibleRect(s.Hwnd, curRaw, out RECT curVis);
-        GetCursorPos(out POINT curCursor);
+        if (!GetWindowRect(s.Hwnd, out RECT curRaw) || IsIconic(s.Hwnd))
+        {
+            AbortCurrentSession("WindowUnavailable");
+            return;
+        }
+        RECT curVis = default;
+        if (!s.ProxyActive || s.WasZoomed) GetVisibleRect(s.Hwnd, curRaw, out curVis);
+        POINT curCursor = TestCursor;
+        if (!s.IsSimulatedTest && !GetCursorPos(out curCursor)) return;
 
         // 从最大化状态撕下为浮动窗口瞬间：锁定还原后的真实几何与抓取点
         if (s.WasZoomed)
@@ -394,7 +448,8 @@ internal sealed class DragCoordinator : IDisposable
                 {
                     if (s.HadUnsnapSizeChange)
                     {
-                        CaptureAnchor(s, curVis, curCursor);
+                        // 跨屏切换也可能同时改变四条边；只有原先贴靠工作区的窗口才需要重新取尺寸。
+                        if (s.StartedSnapped) CaptureAnchor(s, curVis, curCursor);
                         s.HadUnsnapSizeChange = false;
                     }
                     s.Mode = DragMode.Move;
@@ -428,26 +483,18 @@ internal sealed class DragCoordinator : IDisposable
         if (s.Mode != DragMode.Move)
             return;
 
-        // 先用当前鼠标位置试算替身是否已靠近中缝（靠近或已接管时启用跨缝鼠标水平对齐补偿）
+        // 仅在翻越边界或撞到盲区时需要补偿，普通帧只换算一次。
+        var rawCursor = curCursor;
         var preSide = _mapper.GetSideForPixelX(curCursor.X);
-        var (preUx, preUy) = _mapper.CursorPixelToUnified(curCursor, preSide);
-        var preGhost = new UnifiedRect(
-            preUx - s.GrabRatioX * s.LockedUnifiedW,
-            preUy - s.GrabRatioY * s.LockedUnifiedH,
-            s.LockedUnifiedW,
-            s.LockedUnifiedH);
-
-        if (s.ProxyActive || _mapper.TouchesSeam(preGhost, marginUnified: 48.0))
+        bool crossed = preSide != s.TrackedCursorSide;
+        if (crossed || curCursor.X == _mapper.SeamPixelX - 1)
         {
             curCursor = _mapper.WarpCursorAcrossSeamIfNeeded(
                 curCursor,
                 s.PrevCursorPx,
                 ref s.TrackedCursorSide,
-                out _);
-        }
-        else
-        {
-            s.TrackedCursorSide = preSide;
+                out _, simulate: s.IsSimulatedTest);
+            if (s.IsSimulatedTest) TestCursor = curCursor;
         }
         s.PrevCursorPx = curCursor;
 
@@ -458,10 +505,12 @@ internal sealed class DragCoordinator : IDisposable
             s.LockedUnifiedW,
             s.LockedUnifiedH);
         s.LastGhostRect = ghost;
+        if (_trace)
+            Console.WriteLine($"[帧 {Environment.TickCount64}] {s.Awareness} 鼠标=({rawCursor.X},{rawCursor.Y})->({curCursor.X},{curCursor.Y}) 替身=({ghost.Left:F2},{ghost.Top:F2}) {ghost.Width:F2}x{ghost.Height:F2} 真窗={curRaw}");
 
         if (!s.ProxyActive)
         {
-            if (!_mapper.TouchesSeam(ghost, marginUnified: 8.0))
+            if (!crossed && !_mapper.TouchesSeam(ghost, marginUnified: 8.0))
                 return;
 
             // 1. 先点亮双屏 DWM 缩略图覆盖层并刷出一帧，再将真实窗口设为 Alpha=1，确保切换瞬间 0 空帧闪烁
@@ -471,8 +520,11 @@ internal sealed class DragCoordinator : IDisposable
                 return;
             }
 
-            RenderGhostFrame(s, ghost, curRaw);
-            DwmFlush();
+            if (!RenderGhostFrame(s, ghost, curRaw) || DwmFlush() != 0)
+            {
+                AbortCurrentSession("DwmUnavailable");
+                return;
+            }
 
             if (!SafetyGuard.TryHideWindowForProxy(s.Hwnd, out string? failReason))
             {
@@ -491,11 +543,11 @@ internal sealed class DragCoordinator : IDisposable
         var curRawSize = new SIZE { cx = curRaw.Width, cy = curRaw.Height };
         if (ghost != s.LastRenderedGhostRect || curRawSize.cx != s.LastRenderedRawSize.cx || curRawSize.cy != s.LastRenderedRawSize.cy)
         {
-            RenderGhostFrame(s, ghost, curRaw);
+            if (!RenderGhostFrame(s, ghost, curRaw)) AbortCurrentSession("DwmUpdateFailed");
         }
     }
 
-    private void RenderGhostFrame(DragSession s, UnifiedRect ghost, RECT curRaw)
+    private bool RenderGhostFrame(DragSession s, UnifiedRect ghost, RECT curRaw)
     {
         _mapper.ComputeMonitorSlices(
             ghost,
@@ -508,12 +560,14 @@ internal sealed class DragCoordinator : IDisposable
             out double rFrac0,
             out double rFrac1);
 
-        _canvas!.UpdateSlices(
+        if (!_canvas!.UpdateSlices(
             hasLeft, leftRect, lFrac0, lFrac1,
-            hasRight, rightRect, rFrac0, rFrac1);
+            hasRight, rightRect, rFrac0, rFrac1)) return false;
 
         s.LastRenderedGhostRect = ghost;
+        FrameSubmitted?.Invoke();
         s.LastRenderedRawSize = new SIZE { cx = curRaw.Width, cy = curRaw.Height };
+        return true;
     }
 
     public void FinalizeSession(string trigger)
@@ -532,9 +586,10 @@ internal sealed class DragCoordinator : IDisposable
         {
             if (IsWindow(s.Hwnd))
             {
-                if (!IsZoomed(s.Hwnd))
+                if (!IsZoomed(s.Hwnd) && !IsIconic(s.Hwnd))
                 {
                     ApplyPrecisionLanding(s);
+                    AlignGhostForHandoff(s);
                 }
 
                 // 先把已就位的真实窗口恢复不透明并等待 DWM 合成一帧，再撤掉覆盖层 -> 落位 0 闪烁
@@ -557,11 +612,38 @@ internal sealed class DragCoordinator : IDisposable
         }
     }
 
+    private void AlignGhostForHandoff(DragSession s)
+    {
+        var ghost = s.LastGhostRect;
+        if (ghost.Left >= _mapper.RightOriginX || ghost.Right <= MonitorMapper.SeamUnifiedX ||
+            !GetWindowRect(s.Hwnd, out var raw)) return;
+        var (target, side, expected) = _mapper.ComputeLandingVisibleRect(ghost);
+        GetVisibleRect(s.Hwnd, raw, out var actual);
+        // 贴靠、应用自行改尺寸、DWM 仍给出旧矩形时不插入过渡帧。
+        if (Math.Abs(actual.Left - expected.Left) > 12 || Math.Abs(actual.Top - expected.Top) > 12 ||
+            Math.Abs(actual.Width - expected.Width) > 12 || Math.Abs(actual.Height - expected.Height) > 12) return;
+        var (x, y) = _mapper.CursorPixelToUnified(new POINT { X = actual.Left, Y = actual.Top }, side);
+        var (w, h) = _mapper.WindowSizeToUnified(actual, target);
+        var end = new UnifiedRect(x, y, w, h);
+        // 按合成帧推进，最多两帧；低刷新率或忙碌时直接切到落点。
+        if (_settings.Animate && Math.Abs(x - ghost.Left) > 40 && !s.IsSimulatedTest && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0)
+        {
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            foreach (double fraction in new[] { 0.50, 0.85 })
+            {
+                RenderGhostFrame(s, ghost with { Left = ghost.Left + (x - ghost.Left) * fraction }, raw);
+                if (DwmFlush() != 0 || System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds >= 15 ||
+                    (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) break;
+            }
+        }
+        RenderGhostFrame(s, end, raw);
+    }
+
     private void ApplyPrecisionLanding(DragSession s)
     {
         var (targetMon, targetSide, targetVis) = _mapper.ComputeLandingVisibleRect(s.LastGhostRect);
 
-        GetWindowRect(s.Hwnd, out RECT rawBefore);
+        if (!GetWindowRect(s.Hwnd, out RECT rawBefore)) return;
         GetVisibleRect(s.Hwnd, rawBefore, out RECT visBefore);
 
         // 若用户在目标屏幕最边缘触发了 Win11 原生分屏贴靠（如窗口高度已被系统自动拉伸为工作区全高），尊重系统贴靠结果
@@ -569,8 +651,48 @@ internal sealed class DragCoordinator : IDisposable
         bool cursorAtSnapEdge = s.PrevCursorPx.X <= _mapper.Left.Bounds.Left + 8
                                 || s.PrevCursorPx.X >= _mapper.Right.Bounds.Right - 8
                                 || s.PrevCursorPx.Y <= targetMon.Bounds.Top + 8;
-        if (cursorAtSnapEdge && Math.Abs(visBefore.Height - targetMon.WorkArea.Height) <= 16 && Math.Abs(expectedTargetH - targetMon.WorkArea.Height) > 40)
+        var work = targetMon.WorkArea;
+        bool atCorner = (Math.Abs(visBefore.Top-work.Top) <= 12 || Math.Abs(visBefore.Bottom-work.Bottom) <= 12) &&
+                        (Math.Abs(visBefore.Left-work.Left) <= 12 || Math.Abs(visBefore.Right-work.Right) <= 12);
+        bool snapped = (Math.Abs(visBefore.Height-work.Height) <= 16 || Math.Abs(visBefore.Height-work.Height/2) <= 16) &&
+                       (Math.Abs(visBefore.Width-targetVis.Width) > 40 || Math.Abs(expectedTargetH-visBefore.Height) > 40);
+        if (snapped && (atCorner || (cursorAtSnapEdge && Math.Abs(visBefore.Height-work.Height) <= 16)))
         {
+            return;
+        }
+
+        // System/Unaware 的位图缩放交给 Windows，禁止将物理尺寸写回虚拟坐标。
+        if (s.Awareness != DpiAwareness.PerMonitor)
+        {
+            uint dpi = GetDpiForWindow(s.Hwnd);
+            if (dpi == 0 || targetMon.DpiX == 0 || targetMon.DpiY == 0) return;
+            var source = _mapper.FindMonitorForWindow(s.Hwnd);
+            double insetX = Math.Clamp(visBefore.Left - rawBefore.Left, 0, 24) / source.Scale;
+            double insetY = Math.Clamp(visBefore.Top - rawBefore.Top, 0, 24) / source.Scale;
+            int x = (int)Math.Round((targetVis.Left / (double)targetMon.DpiX - insetX / 96) * dpi);
+            int y = (int)Math.Round((targetVis.Top / (double)targetMon.DpiY - insetY / 96) * dpi);
+            nint previous = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(s.Hwnd));
+            if (previous == 0) return;
+            try
+            {
+                if (!SetWindowPos(s.Hwnd, 0, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE))
+                {
+                    Console.WriteLine($"[落位失败] {s.Awareness} Win32={Marshal.GetLastWin32Error()}");
+                    return;
+                }
+                // WinUI 可能在原生拖动循环中自行改变大小。只在目标窗口自身的坐标系内比较和恢复。
+                var locked = s.NativeSize;
+                if (!cursorAtSnapEdge && locked.cx > 0 && locked.cy > 0 && !IsZoomed(s.Hwnd) &&
+                    (GetWindowLongPtr(s.Hwnd, GWL_STYLE) & (nint)WS_THICKFRAME) != 0 &&
+                    GetWindowRect(s.Hwnd, out var actual) &&
+                    (Math.Abs(actual.Width - locked.cx) > 3 || Math.Abs(actual.Height - locked.cy) > 3))
+                {
+                    Console.WriteLine($"[还原异常尺寸] {actual.Width}x{actual.Height} -> {locked.cx}x{locked.cy}");
+                    if (!SetWindowPos(s.Hwnd, 0, x, y, locked.cx, locked.cy, SWP_NOZORDER | SWP_NOACTIVATE))
+                        Console.WriteLine($"[尺寸还原失败] Win32={Marshal.GetLastWin32Error()}");
+                }
+            }
+            finally { SetThreadDpiAwarenessContext(previous); }
             return;
         }
 
@@ -659,23 +781,26 @@ internal sealed class DragCoordinator : IDisposable
 
     private void StartDragTimer()
     {
-        if (_timerRunning || _canvas == null || _canvas.LeftCanvasHwnd == 0)
+        if (_dragTimer != null || _canvas == null || _canvas.LeftCanvasHwnd == 0)
             return;
         timeBeginPeriod(1);
-        SetTimer(_canvas.LeftCanvasHwnd, DragTickTimerId, 4, 0);
-        _timerRunning = true;
+        // USER32 SetTimer 最小 10ms。线程池只投递消息，所有窗口操作仍在 STA 线程执行。
+        _dragTimer = new Timer(_ =>
+        {
+            if (Interlocked.Exchange(ref _tickPending, 1) == 0 &&
+                !PostThreadMessageW(_uiThreadId, DragTickMessage, 0, 0))
+                Interlocked.Exchange(ref _tickPending, 0);
+        }, null, 4, 4);
     }
 
     private void StopDragTimer()
     {
-        if (!_timerRunning)
-            return;
-        if (_canvas != null && _canvas.LeftCanvasHwnd != 0)
-        {
-            KillTimer(_canvas.LeftCanvasHwnd, DragTickTimerId);
-        }
+        if (_hookLocation != 0) { UnhookWinEvent(_hookLocation); _hookLocation = 0; }
+        if (_hookDestroy != 0) { UnhookWinEvent(_hookDestroy); _hookDestroy = 0; }
+        if (_dragTimer == null) return;
+        _dragTimer.Dispose();
+        _dragTimer = null;
         timeEndPeriod(1);
-        _timerRunning = false;
     }
 
     private bool IsEligibleTopLevelWindow(nint hwnd)
@@ -689,6 +814,16 @@ internal sealed class DragCoordinator : IDisposable
         GetWindowThreadProcessId(hwnd, out uint pid);
         if (pid == (uint)Environment.ProcessId)
             return false;
+
+        if (_settings.Excluded.Length != 0)
+        {
+            try
+            {
+                using var process = System.Diagnostics.Process.GetProcessById((int)pid);
+                if (_settings.Excluded.Contains(process.ProcessName, StringComparer.OrdinalIgnoreCase)) return false;
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { return false; }
+        }
 
         nint style = GetWindowLongPtr(hwnd, GWL_STYLE);
         if ((style & (nint)WS_CHILD) != 0)
@@ -719,16 +854,8 @@ internal sealed class DragCoordinator : IDisposable
 
     private static string DescribeWindow(nint hwnd)
     {
-        string title = GetWindowTitleStr(hwnd);
         string cls = GetClassNameStr(hwnd);
-        return $"\"{title}\" ({cls}, 0x{hwnd:X})";
-    }
-
-    private static string GetWindowTitleStr(nint hwnd)
-    {
-        char[] buf = new char[256];
-        int len = GetWindowTextW(hwnd, buf, buf.Length);
-        return len > 0 ? new string(buf, 0, len) : "";
+        return $"{cls} (0x{hwnd:X})";
     }
 
     private static string GetClassNameStr(nint hwnd)

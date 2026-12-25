@@ -21,6 +21,8 @@ internal sealed class GhostOverlayCanvas : IDisposable
     private nint _leftThumb;
     private nint _rightThumb;
     private bool _sessionActive;
+    private bool _leftVisible;
+    private bool _rightVisible;
     private double _borderFracL;
     private double _borderFracT;
     private double _borderFracR;
@@ -113,7 +115,7 @@ internal sealed class GhostOverlayCanvas : IDisposable
     {
         EndSession();
 
-        if (_leftHwnd == 0)
+        if (_leftHwnd == 0 || _rightHwnd == 0)
             return false;
 
         // 仅在窗口完整位于单屏的拖动起点计算不可见阴影边框比例（并做安全上限钳位），
@@ -161,7 +163,7 @@ internal sealed class GhostOverlayCanvas : IDisposable
         return true;
     }
 
-    public void UpdateSlices(
+    public bool UpdateSlices(
         bool hasLeft,
         RECT leftScreenRect,
         double leftFrac0,
@@ -171,12 +173,9 @@ internal sealed class GhostOverlayCanvas : IDisposable
         double rightFrac0,
         double rightFrac1)
     {
-        if (!_sessionActive || _leftThumb == 0)
-            return;
-
-        DwmQueryThumbnailSourceSize(_leftThumb, out SIZE srcSize);
-        if (srcSize.cx <= 0 || srcSize.cy <= 0)
-            return;
+        if (!_sessionActive || _leftThumb == 0 || _rightThumb == 0 || (!hasLeft && !hasRight) ||
+            DwmQueryThumbnailSourceSize(_leftThumb, out SIZE srcSize) != 0 || srcSize.cx <= 0 || srcSize.cy <= 0)
+            return false;
 
         // 直接基于 DWM 实际纹理尺寸应用安全钳位的边框裁剪，彻底杜绝跨缝期间 rcSource 比例畸变
         int insetL = (int)Math.Round(srcSize.cx * _borderFracL);
@@ -186,7 +185,8 @@ internal sealed class GhostOverlayCanvas : IDisposable
         int visW = Math.Max(1, srcSize.cx - insetL - insetR);
         int visH = Math.Max(1, srcSize.cy - insetT - insetB);
 
-        // 更新左屏缩略图切片
+        // 单屏期间，另一侧只在从显示变为隐藏时提交一次。
+        if (hasLeft || _leftVisible)
         {
             var propsL = BuildThumbProps(
                 hasLeft,
@@ -198,11 +198,12 @@ internal sealed class GhostOverlayCanvas : IDisposable
                 visH,
                 leftFrac0,
                 leftFrac1);
-            DwmUpdateThumbnailProperties(_leftThumb, ref propsL);
+            if (DwmUpdateThumbnailProperties(_leftThumb, ref propsL) != 0) return false;
+            _leftVisible = hasLeft;
         }
 
         // 更新右屏缩略图切片
-        if (_rightThumb != 0)
+        if (hasRight || _rightVisible)
         {
             var propsR = BuildThumbProps(
                 hasRight,
@@ -214,8 +215,10 @@ internal sealed class GhostOverlayCanvas : IDisposable
                 visH,
                 rightFrac0,
                 rightFrac1);
-            DwmUpdateThumbnailProperties(_rightThumb, ref propsR);
+            if (DwmUpdateThumbnailProperties(_rightThumb, ref propsR) != 0) return false;
+            _rightVisible = hasRight;
         }
+        return true;
     }
 
     private static DWM_THUMBNAIL_PROPERTIES BuildThumbProps(
@@ -271,6 +274,7 @@ internal sealed class GhostOverlayCanvas : IDisposable
     public void EndSession()
     {
         _sessionActive = false;
+        _leftVisible = _rightVisible = false;
 
         if (_leftThumb != 0)
         {
