@@ -131,10 +131,12 @@ internal sealed class MonitorMapper
 
             if (normalCrossRight || deadWallHitRight)
             {
-                double normY = Math.Clamp((curPx.Y - Left.Bounds.Top) / (double)Left.Bounds.Height, 0.0, 1.0);
+                // 关键：使用跨缝前仍在左屏坐标系中的 prevPx.Y，避免与 Win11 自带「跨显示器轻松移动光标」发生二次重映射导致 Y 偏移
+                int srcY = prevPx.X < seamX ? prevPx.Y : curPx.Y;
+                double normY = Math.Clamp((srcY - Left.Bounds.Top) / (double)Left.Bounds.Height, 0.0, 1.0);
                 int newY = Right.Bounds.Top + (int)Math.Round(normY * (Right.Bounds.Height - 1));
                 newY = Math.Clamp(newY, Right.Bounds.Top, Right.Bounds.Bottom - 1);
-                int newX = Math.Max(seamX + 1, curPx.X); // 2px 滞回防抖
+                int newX = Math.Max(seamX + 3, curPx.X); // 3px 滞回防慢速抖动
 
                 SetCursorPos(newX, newY);
                 trackedSide = ScreenSide.Right;
@@ -146,10 +148,12 @@ internal sealed class MonitorMapper
         {
             if (curPx.X < seamX)
             {
-                double normY = Math.Clamp((curPx.Y - Right.Bounds.Top) / (double)Right.Bounds.Height, 0.0, 1.0);
+                // 关键：使用跨缝前仍在右屏坐标系中的 prevPx.Y
+                int srcY = prevPx.X >= seamX ? prevPx.Y : curPx.Y;
+                double normY = Math.Clamp((srcY - Right.Bounds.Top) / (double)Right.Bounds.Height, 0.0, 1.0);
                 int newY = Left.Bounds.Top + (int)Math.Round(normY * (Left.Bounds.Height - 1));
                 newY = Math.Clamp(newY, Left.Bounds.Top, Left.Bounds.Bottom - 1);
-                int newX = Math.Min(seamX - 2, curPx.X); // 2px 滞回防抖
+                int newX = Math.Min(seamX - 4, curPx.X); // 3px 滞回防慢速抖动
 
                 SetCursorPos(newX, newY);
                 trackedSide = ScreenSide.Left;
@@ -270,24 +274,34 @@ internal sealed class MonitorMapper
     {
         if (!IsDualMonitor || ghost.CenterX < SeamUnifiedX)
         {
-            var rect = new RECT
+            int w = (int)Math.Round(ghost.Width * LeftScaleX);
+            int h = (int)Math.Round(ghost.Height * LeftScaleY);
+            int left = Left.Bounds.Left + (int)Math.Round(ghost.Left * LeftScaleX);
+            int top = Left.Bounds.Top + (int)Math.Round(ghost.Top * LeftScaleY);
+
+            // 若松手时窗口仍骑在中缝上，将其干净贴齐到主落位屏（左屏）一侧，彻底避免 Windows 混合 DPI 跨缝静止错乱
+            if (IsDualMonitor && left + w > Left.Bounds.Right)
             {
-                Left = Left.Bounds.Left + (int)Math.Round(ghost.Left * LeftScaleX),
-                Top = Left.Bounds.Top + (int)Math.Round(ghost.Top * LeftScaleY),
-                Right = Left.Bounds.Left + (int)Math.Round(ghost.Right * LeftScaleX),
-                Bottom = Left.Bounds.Top + (int)Math.Round(ghost.Bottom * LeftScaleY)
-            };
+                left = Left.Bounds.Right - w;
+            }
+
+            var rect = new RECT { Left = left, Top = top, Right = left + w, Bottom = top + h };
             return (Left, ScreenSide.Left, rect);
         }
         else
         {
-            var rect = new RECT
+            int w = (int)Math.Round(ghost.Width * RightScaleX);
+            int h = (int)Math.Round(ghost.Height * RightScaleY);
+            int left = Right.Bounds.Left + (int)Math.Round((ghost.Left - SeamUnifiedX) * RightScaleX);
+            int top = Right.Bounds.Top + (int)Math.Round(ghost.Top * RightScaleY);
+
+            // 若松手时窗口仍骑在中缝上，将其干净贴齐到主落位屏（右屏）一侧
+            if (left < Right.Bounds.Left)
             {
-                Left = Right.Bounds.Left + (int)Math.Round((ghost.Left - SeamUnifiedX) * RightScaleX),
-                Top = Right.Bounds.Top + (int)Math.Round(ghost.Top * RightScaleY),
-                Right = Right.Bounds.Left + (int)Math.Round((ghost.Right - SeamUnifiedX) * RightScaleX),
-                Bottom = Right.Bounds.Top + (int)Math.Round(ghost.Bottom * RightScaleY)
-            };
+                left = Right.Bounds.Left;
+            }
+
+            var rect = new RECT { Left = left, Top = top, Right = left + w, Bottom = top + h };
             return (Right, ScreenSide.Right, rect);
         }
     }

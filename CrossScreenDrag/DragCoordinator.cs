@@ -230,15 +230,8 @@ internal sealed class DragCoordinator : IDisposable
                 break;
 
             case EVENT_SYSTEM_CAPTUREEND:
-                if (_session != null && hwnd == _session.Hwnd && !_session.IsSimulatedTest)
-                {
-                    // 若捕获意外丢失且鼠标已松开，立即收尾
-                    bool mouseDown = ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000) != 0;
-                    if (!mouseDown)
-                    {
-                        FinalizeSession("EVENT_SYSTEM_CAPTUREEND");
-                    }
-                }
+                // 注意：CAPTUREEND 通常早于 MOVESIZEEND 触发，不能立刻落位以免与系统模态拖动收尾冲突；
+                // 此处仅做状态记录，统一交给 MOVESIZEEND 或 90ms MouseUpWatchdog 安全收尾。
                 break;
 
             case EVENT_OBJECT_DESTROY:
@@ -472,13 +465,13 @@ internal sealed class DragCoordinator : IDisposable
                 return;
 
             // 1. 先点亮双屏 DWM 缩略图覆盖层并刷出一帧，再将真实窗口设为 Alpha=1，确保切换瞬间 0 空帧闪烁
-            if (!_canvas.BeginSession(s.Hwnd))
+            if (!_canvas.BeginSession(s.Hwnd, curRaw, curVis))
             {
                 s.Mode = DragMode.Aborted;
                 return;
             }
 
-            RenderGhostFrame(s, ghost, curRaw, curVis);
+            RenderGhostFrame(s, ghost, curRaw);
             DwmFlush();
 
             if (!SafetyGuard.TryHideWindowForProxy(s.Hwnd, out string? failReason))
@@ -498,11 +491,11 @@ internal sealed class DragCoordinator : IDisposable
         var curRawSize = new SIZE { cx = curRaw.Width, cy = curRaw.Height };
         if (ghost != s.LastRenderedGhostRect || curRawSize.cx != s.LastRenderedRawSize.cx || curRawSize.cy != s.LastRenderedRawSize.cy)
         {
-            RenderGhostFrame(s, ghost, curRaw, curVis);
+            RenderGhostFrame(s, ghost, curRaw);
         }
     }
 
-    private void RenderGhostFrame(DragSession s, UnifiedRect ghost, RECT curRaw, RECT curVis)
+    private void RenderGhostFrame(DragSession s, UnifiedRect ghost, RECT curRaw)
     {
         _mapper.ComputeMonitorSlices(
             ghost,
@@ -516,9 +509,6 @@ internal sealed class DragCoordinator : IDisposable
             out double rFrac1);
 
         _canvas!.UpdateSlices(
-            s.Hwnd,
-            curRaw,
-            curVis,
             hasLeft, leftRect, lFrac0, lFrac1,
             hasRight, rightRect, rFrac0, rFrac1);
 
@@ -584,7 +574,8 @@ internal sealed class DragCoordinator : IDisposable
             return;
         }
 
-        // 第 1 步：先把仍处于 Alpha=1 的真实窗口移到目标显示器中心区域，确保跨屏时同步触发目标屏 WM_DPICHANGED
+        // 第 1 步：先把仍处于 Alpha=1 的真实窗口移到目标显示器内部，确保跨屏时同步触发目标屏 WM_DPICHANGED
+        nint prevMon = MonitorFromWindow(s.Hwnd, MONITOR_DEFAULTTONEAREST);
         SetWindowPos(
             s.Hwnd,
             0,
@@ -594,14 +585,35 @@ internal sealed class DragCoordinator : IDisposable
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 
-        // 第 2 步：读取目标屏 DPI 下的最新不可见边框厚度，精确校准到与替身 1px 不差的物理落点（同时修复非 Per-Monitor DPI 老软件尺寸）
+        if (prevMon != targetMon.Handle)
+        {
+            DwmFlush();
+        }
+
+        // 第 2 步：读取目标屏 DPI 下的不可见边框厚度并严格钳位（防止 DWMWA_EXTENDED_FRAME_BOUNDS 跨 DPI 延迟/失配导致窗口尺寸爆炸）
         GetWindowRect(s.Hwnd, out RECT rawAfter);
         GetVisibleRect(s.Hwnd, rawAfter, out RECT visAfter);
 
-        int insetL = visAfter.Left - rawAfter.Left;
-        int insetT = visAfter.Top - rawAfter.Top;
-        int extraW = rawAfter.Width - visAfter.Width;
-        int extraH = rawAfter.Height - visAfter.Height;
+        int rawDiffW = rawAfter.Width - visAfter.Width;
+        int rawDiffH = rawAfter.Height - visAfter.Height;
+        int insetL, insetT, extraW, extraH;
+
+        if (rawDiffW >= 0 && rawDiffW <= 48 && rawDiffH >= 0 && rawDiffH <= 32)
+        {
+            insetL = Math.Clamp(visAfter.Left - rawAfter.Left, 0, 24);
+            insetT = Math.Clamp(visAfter.Top - rawAfter.Top, 0, 24);
+            extraW = rawDiffW;
+            extraH = rawDiffH;
+        }
+        else
+        {
+            // 若跨 DPI 瞬间 GetWindowRect 与 EXTENDED_FRAME_BOUNDS 差值异常，回退到标准 Win11 边框估算值，绝不放大窗口
+            int stdBorder = (int)Math.Round(7 * targetMon.Scale);
+            insetL = stdBorder;
+            insetT = 0;
+            extraW = stdBorder * 2;
+            extraH = stdBorder;
+        }
 
         int finalRawX = targetVis.Left - insetL;
         int finalRawY = targetVis.Top - insetT;

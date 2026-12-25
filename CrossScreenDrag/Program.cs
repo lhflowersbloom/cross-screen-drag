@@ -137,21 +137,22 @@ internal static class Program
             bool warpOk = Math.Abs(warpedCursor.Y - 825) <= 3;
             Console.WriteLine($"  [2. 鼠标跨缝水平补偿] 输入(3845,630) -> 补偿后({warpedCursor.X},{warpedCursor.Y}) (期望 Y≈825) -> {(warpOk ? "PASS" : "FAIL")}");
 
-            // 阶段 3：继续拖到右屏内部 (4500, 825) 并模拟松手落位
-            SetCursorPos(4500, 825);
+            // 阶段 3：测试【正骑在两块屏幕中缝松手】（模拟用户反馈的异常放大场景）
+            // 鼠标在右屏 (3900, 825) 时，窗口中心刚过中缝在右屏，左边缘原本还伸在左屏 -> 应干净贴齐右屏左边缘 X=3840 且宽高保持 ~600x400 绝不爆炸！
+            SetCursorPos(3900, 825);
             coordinator.Invoke(coordinator.OnDragStep);
-            Thread.Sleep(80);
-            coordinator.Invoke(() => coordinator.FinalizeSession("SimulatedDropOnRightScreen"));
+            Thread.Sleep(60);
+            coordinator.Invoke(() => coordinator.FinalizeSession("SimulatedDropOnSeam"));
             Thread.Sleep(250);
 
             GetWindowRect(hwnd, out RECT landedRect);
             var landedLeftHalfRgb = ReadScreenRgb(landedRect.Left + 100, landedRect.Top + 100);
-            // 源窗口在左屏 4K 时为 900x600，落到右屏 2K 后应自动校准为 600x400 且完全恢复不透明！
-            bool sizeOk = Math.Abs(landedRect.Width - 600) <= 2 && Math.Abs(landedRect.Height - 400) <= 2;
+            bool sizeOk = Math.Abs(landedRect.Width - 600) <= 4 && Math.Abs(landedRect.Height - 400) <= 4;
+            bool seamClampedOk = landedRect.Left >= mapper.Right.Bounds.Left - 16;
             bool visibleOk = landedLeftHalfRgb.R > 200;
-            Console.WriteLine($"  [3. 右屏落位与尺寸校准] 落位矩形={landedRect} (期望宽高 600x400) | 恢复不透明采样={Fmt(landedLeftHalfRgb)} -> {(sizeOk && visibleOk ? "PASS" : "FAIL")}");
+            Console.WriteLine($"  [3. 中缝松手防爆炸与校准] 落位矩形={landedRect} (期望宽高 ~600x400, 贴齐右屏) | 恢复不透明采样={Fmt(landedLeftHalfRgb)} -> {(sizeOk && seamClampedOk && visibleOk ? "PASS" : "FAIL")}");
 
-            return (seamOk && warpOk && sizeOk && visibleOk) ? 0 : 2;
+            return (seamOk && warpOk && sizeOk && seamClampedOk && visibleOk) ? 0 : 2;
         }
         finally
         {

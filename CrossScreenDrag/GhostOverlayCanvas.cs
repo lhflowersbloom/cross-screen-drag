@@ -21,6 +21,10 @@ internal sealed class GhostOverlayCanvas : IDisposable
     private nint _leftThumb;
     private nint _rightThumb;
     private bool _sessionActive;
+    private double _borderFracL;
+    private double _borderFracT;
+    private double _borderFracR;
+    private double _borderFracB;
 
     public nint LeftCanvasHwnd => _leftHwnd;
     public nint RightCanvasHwnd => _rightHwnd;
@@ -105,12 +109,30 @@ internal sealed class GhostOverlayCanvas : IDisposable
         return hwnd;
     }
 
-    public bool BeginSession(nint targetHwnd)
+    public bool BeginSession(nint targetHwnd, RECT initialRawRect, RECT initialVisRect)
     {
         EndSession();
 
         if (_leftHwnd == 0)
             return false;
+
+        // 仅在窗口完整位于单屏的拖动起点计算不可见阴影边框比例（并做安全上限钳位），
+        // 避免跨缝慢拖期间隐藏真窗口跨越 DPI 边界时 GetWindowRect 与 DWMWA_EXTENDED_FRAME_BOUNDS 瞬间失配导致纵向拉伸！
+        _borderFracL = 0;
+        _borderFracT = 0;
+        _borderFracR = 0;
+        _borderFracB = 0;
+        if (initialRawRect.Width > 0 && initialRawRect.Height > 0)
+        {
+            int bL = Math.Clamp(initialVisRect.Left - initialRawRect.Left, 0, 24);
+            int bT = Math.Clamp(initialVisRect.Top - initialRawRect.Top, 0, 24);
+            int bR = Math.Clamp(initialRawRect.Right - initialVisRect.Right, 0, 24);
+            int bB = Math.Clamp(initialRawRect.Bottom - initialVisRect.Bottom, 0, 24);
+            _borderFracL = Math.Min(0.06, bL / (double)initialRawRect.Width);
+            _borderFracT = Math.Min(0.06, bT / (double)initialRawRect.Height);
+            _borderFracR = Math.Min(0.06, bR / (double)initialRawRect.Width);
+            _borderFracB = Math.Min(0.06, bB / (double)initialRawRect.Height);
+        }
 
         int hrL = DwmRegisterThumbnail(_leftHwnd, targetHwnd, out _leftThumb);
         if (hrL != 0 || _leftThumb == 0)
@@ -140,9 +162,6 @@ internal sealed class GhostOverlayCanvas : IDisposable
     }
 
     public void UpdateSlices(
-        nint targetHwnd,
-        RECT liveRawRect,
-        RECT liveVisRect,
         bool hasLeft,
         RECT leftScreenRect,
         double leftFrac0,
@@ -159,17 +178,13 @@ internal sealed class GhostOverlayCanvas : IDisposable
         if (srcSize.cx <= 0 || srcSize.cy <= 0)
             return;
 
-        // 按实时 DWM 纹理尺寸比例动态换算可见边框裁剪量（彻底消除跨屏中途 WM_DPICHANGED 那 1 帧的尺寸竞争）
-        int insetL = 0, insetT = 0, visW = srcSize.cx, visH = srcSize.cy;
-        if (liveRawRect.Width > 0 && liveRawRect.Height > 0)
-        {
-            double ratioX = (double)srcSize.cx / liveRawRect.Width;
-            double ratioY = (double)srcSize.cy / liveRawRect.Height;
-            insetL = Math.Max(0, (int)Math.Round((liveVisRect.Left - liveRawRect.Left) * ratioX));
-            insetT = Math.Max(0, (int)Math.Round((liveVisRect.Top - liveRawRect.Top) * ratioY));
-            visW = Math.Clamp((int)Math.Round(liveVisRect.Width * ratioX), 1, srcSize.cx - insetL);
-            visH = Math.Clamp((int)Math.Round(liveVisRect.Height * ratioY), 1, srcSize.cy - insetT);
-        }
+        // 直接基于 DWM 实际纹理尺寸应用安全钳位的边框裁剪，彻底杜绝跨缝期间 rcSource 比例畸变
+        int insetL = (int)Math.Round(srcSize.cx * _borderFracL);
+        int insetT = (int)Math.Round(srcSize.cy * _borderFracT);
+        int insetR = (int)Math.Round(srcSize.cx * _borderFracR);
+        int insetB = (int)Math.Round(srcSize.cy * _borderFracB);
+        int visW = Math.Max(1, srcSize.cx - insetL - insetR);
+        int visH = Math.Max(1, srcSize.cy - insetT - insetB);
 
         // 更新左屏缩略图切片
         {
