@@ -8,7 +8,8 @@ internal sealed record Preferences
     internal static readonly string Folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CrossScreenDrag");
     private static readonly string FileName = Path.Combine(Folder, "settings.json");
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    private const string RunName = "CrossScreenDrag";
+    private const string RunName = "SeamDrag";
+    private const string LegacyRunName = "CrossScreenDrag";
 
     public double OffsetMm { get; init; }
     public double GapMm { get; init; }
@@ -47,13 +48,39 @@ internal sealed record Preferences
         get
         {
             using var key = Registry.CurrentUser.OpenSubKey(RunKey);
-            return key?.GetValue(RunName) is string;
+            return key?.GetValue(RunName) is string || key?.GetValue(LegacyRunName) is string;
         }
         set
         {
             using var key = Registry.CurrentUser.CreateSubKey(RunKey);
-            if (value) key.SetValue(RunName, $"\"{Program.Executable}\" --tray");
-            else key.DeleteValue(RunName, false);
+            if (value)
+            {
+                key.SetValue(RunName, $"\"{Program.Executable}\" --tray");
+                key.DeleteValue(LegacyRunName, false);
+            }
+            else
+            {
+                key.DeleteValue(RunName, false);
+                key.DeleteValue(LegacyRunName, false);
+            }
+        }
+    }
+
+    internal static void RefreshStartupPathIfEnabled()
+    {
+        if (Path.GetFileNameWithoutExtension(Program.Executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+            return;
+        using var readKey = Registry.CurrentUser.OpenSubKey(RunKey);
+        if (readKey == null) return;
+        bool hasNew = readKey.GetValue(RunName) is string;
+        bool hasLegacy = readKey.GetValue(LegacyRunName) is string;
+        if (!hasNew && !hasLegacy) return;
+        string expected = $"\"{Program.Executable}\" --tray";
+        if (readKey.GetValue(RunName) as string != expected || readKey.GetValue(LegacyRunName) != null)
+        {
+            using var writeKey = Registry.CurrentUser.CreateSubKey(RunKey);
+            writeKey.SetValue(RunName, expected);
+            writeKey.DeleteValue(LegacyRunName, false);
         }
     }
 }

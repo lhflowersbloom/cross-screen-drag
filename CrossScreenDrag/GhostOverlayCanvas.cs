@@ -23,6 +23,7 @@ internal sealed class GhostOverlayCanvas : IDisposable
     private bool _sessionActive;
     private bool _leftVisible;
     private bool _rightVisible;
+    private byte _lastOpacity = 255;
     private double _borderFracL;
     private double _borderFracT;
     private double _borderFracR;
@@ -154,6 +155,7 @@ internal sealed class GhostOverlayCanvas : IDisposable
         }
 
         _sessionActive = true;
+        _lastOpacity = 255;
         SetWindowPos(_leftHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         if (_rightHwnd != 0)
         {
@@ -171,7 +173,8 @@ internal sealed class GhostOverlayCanvas : IDisposable
         bool hasRight,
         RECT rightScreenRect,
         double rightFrac0,
-        double rightFrac1)
+        double rightFrac1,
+        byte opacity = 255)
     {
         if (!_sessionActive || _leftThumb == 0 || _rightThumb == 0 || (!hasLeft && !hasRight) ||
             DwmQueryThumbnailSourceSize(_leftThumb, out SIZE srcSize) != 0 || srcSize.cx <= 0 || srcSize.cy <= 0)
@@ -197,7 +200,8 @@ internal sealed class GhostOverlayCanvas : IDisposable
                 visW,
                 visH,
                 leftFrac0,
-                leftFrac1);
+                leftFrac1,
+                opacity);
             if (DwmUpdateThumbnailProperties(_leftThumb, ref propsL) != 0) return false;
             _leftVisible = hasLeft;
         }
@@ -214,10 +218,12 @@ internal sealed class GhostOverlayCanvas : IDisposable
                 visW,
                 visH,
                 rightFrac0,
-                rightFrac1);
+                rightFrac1,
+                opacity);
             if (DwmUpdateThumbnailProperties(_rightThumb, ref propsR) != 0) return false;
             _rightVisible = hasRight;
         }
+        _lastOpacity = opacity;
         return true;
     }
 
@@ -230,7 +236,8 @@ internal sealed class GhostOverlayCanvas : IDisposable
         int visW,
         int visH,
         double frac0,
-        double frac1)
+        double frac1,
+        byte opacity)
     {
         if (!visible || frac1 <= frac0)
         {
@@ -265,7 +272,7 @@ internal sealed class GhostOverlayCanvas : IDisposable
                 Right = srcX1,
                 Bottom = insetT + visH
             },
-            opacity = 255,
+            opacity = opacity,
             fVisible = 1,
             fSourceClientAreaOnly = 0
         };
@@ -275,6 +282,7 @@ internal sealed class GhostOverlayCanvas : IDisposable
     {
         _sessionActive = false;
         _leftVisible = _rightVisible = false;
+        _lastOpacity = 255;
 
         if (_leftThumb != 0)
         {

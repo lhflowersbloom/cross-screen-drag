@@ -16,6 +16,7 @@ internal static class NativeMethods
     public const uint WS_POPUP = 0x80000000;
     public const uint WS_VISIBLE = 0x10000000;
     public const uint WS_THICKFRAME = 0x00040000;
+    public const uint WS_CAPTION = 0x00C00000;
     public const uint WS_CHILD = 0x40000000;
 
     public const uint WS_EX_TOPMOST = 0x00000008;
@@ -83,6 +84,7 @@ internal static class NativeMethods
     // DWM
     public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
     public const int DWMWA_CLOAK = 13;
+    public const int DWMWA_CLOAKED = 14;
     public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
     public const int DWMWA_BORDER_COLOR = 34;
     public const int DWMWCP_DONOTROUND = 1;
@@ -95,6 +97,8 @@ internal static class NativeMethods
     public const uint DWM_TNP_SOURCECLIENTAREAONLY = 0x00000010;
 
     // GDI
+    public const int HORZSIZE = 4;
+    public const int VERTSIZE = 6;
     public const int BLACK_BRUSH = 4;
     public const int SRCCOPY = 0x00CC0020;
     public const uint DIB_RGB_COLORS = 0;
@@ -289,6 +293,9 @@ internal static class NativeMethods
     public static extern bool IsIconic(nint hWnd);
 
     [DllImport("user32.dll")]
+    public static extern bool IsWindowArranged(nint hWnd);
+
+    [DllImport("user32.dll")]
     public static extern nint GetAncestor(nint hwnd, uint gaFlags);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -407,6 +414,9 @@ internal static class NativeMethods
     public static extern int DwmGetWindowAttribute(nint hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
 
     [DllImport("dwmapi.dll")]
+    public static extern int DwmGetWindowAttribute(nint hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+    [DllImport("dwmapi.dll")]
     public static extern int DwmSetWindowAttribute(nint hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
 
     [DllImport("dwmapi.dll")]
@@ -429,6 +439,12 @@ internal static class NativeMethods
 
     [DllImport("dwmapi.dll")]
     public static extern int DwmFlush();
+
+    [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
+    public static extern nint CreateDCW(string? pwszDriver, string pwszDevice, string? pszPort, nint pdm);
+
+    [DllImport("gdi32.dll")]
+    public static extern int GetDeviceCaps(nint hdc, int index);
 
     [DllImport("gdi32.dll")]
     public static extern nint GetStockObject(int i);

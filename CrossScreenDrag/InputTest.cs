@@ -93,7 +93,7 @@ internal static partial class Program
         return resize;
     }
 
-    private static bool TestTaskInput(DragCoordinator coordinator, List<double> timings, List<double> intervals)
+    private static bool TestTaskInput(MonitorMapper mapper, DragCoordinator coordinator, List<double> timings, List<double> intervals)
     {
         using var task = Process.GetProcessesByName("Taskmgr").FirstOrDefault(p => p.MainWindowHandle != 0);
         if (task == null || !string.Equals(task.MainModule?.FileName, Path.Combine(Environment.SystemDirectory, "Taskmgr.exe"), StringComparison.OrdinalIgnoreCase)) return false;
@@ -119,7 +119,7 @@ internal static partial class Program
             Thread.Sleep(350);
             for (int i=0; i<2; i++)
             {
-                if (task.HasExited || !DragWithInput(h, coordinator, fromRight ? 1-i : i, timings, intervals, native)) { ok=false; break; }
+                if (task.HasExited || !DragWithInput(h, mapper, coordinator, fromRight ? 1-i : i, timings, intervals, native)) { ok=false; break; }
             }
         }
         finally
@@ -152,7 +152,7 @@ internal static partial class Program
 
     private static int RunInputTest(MonitorMapper mapper, DragCoordinator coordinator)
     {
-        if (!mapper.IsDualMonitor || mapper.SeamPixelX != 3840 || mapper.Right.Bounds.Top != 405 ||
+        if (!mapper.IsDualMonitor || mapper.SeamPixelX != 3840 || mapper.Left.Bounds.Width != 3840 || mapper.Right.Bounds.Width != 2560 ||
             !coordinator.HooksInstalled || !coordinator.HotkeyRegistered || !GetCursorPos(out var saved) ||
             ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000) != 0) return 1;
         try
@@ -173,7 +173,7 @@ internal static partial class Program
             }
             ReportTimes("DwmFlush wait", flush);
             if (Environment.GetCommandLineArgs().Contains("--task-only"))
-                return TestTaskInput(coordinator, timings, intervals) ? 0 : 2;
+                return TestTaskInput(mapper, coordinator, timings, intervals) ? 0 : 2;
             bool passed = true;
             foreach (string flag in new[] { "--system", "--unaware", "--per-monitor" })
             {
@@ -191,7 +191,7 @@ internal static partial class Program
                     }
                     for (int i = 0; i < 7; i++)
                     {
-                        if (!DragWithInput(hwnd, coordinator, i, timings, intervals)) { passed = false; break; }
+                        if (!DragWithInput(hwnd, mapper, coordinator, i, timings, intervals)) { passed = false; break; }
                     }
                 }
                 finally
@@ -201,7 +201,7 @@ internal static partial class Program
                 }
             }
             if (timings.Count > 0 && Environment.GetCommandLineArgs().Contains("--include-taskmgr"))
-                passed &= TestTaskInput(coordinator, timings, intervals);
+                passed &= TestTaskInput(mapper, coordinator, timings, intervals);
             ReportTimes("Cursor latency", timings);
             ReportTimes("Fast drag submission interval", intervals);
             return passed ? 0 : 2;
@@ -209,7 +209,7 @@ internal static partial class Program
         finally { SetCursorPos(saved.X, saved.Y); }
     }
 
-    private static bool DragWithInput(nint hwnd, DragCoordinator coordinator, int index, List<double> timings, List<double> intervals, RECT? original = null)
+    private static bool DragWithInput(nint hwnd, MonitorMapper mapper, DragCoordinator coordinator, int index, List<double> timings, List<double> intervals, RECT? original = null)
     {
         bool right = index % 2 == 0;
         int dir = right ? 1 : -1;
@@ -240,7 +240,9 @@ internal static partial class Program
             return false;
         }
         double drift = 0;
-        int seam = 3840;
+        int seam = mapper.SeamPixelX;
+        int rt = mapper.Right.Bounds.Top;
+        int rb = mapper.Right.Bounds.Bottom;
         try
         {
             mouse_event(2, 0, 0, 0, 0);
@@ -248,9 +250,9 @@ internal static partial class Program
             // Windows 在越过拖动阈值后才发送 MOVESIZESTART。先水平起拖，避免把纵向大跳当作抓取点。
             if (!SetCursorPos(x + dir * 10, y)) return false;
             Thread.Sleep(80);
-            if (index == 2) y = 250;
-            if (index == 4) y = 1900;
-            if (index >= 5) y = 900;
+            if (index == 2) y = Math.Max(40, rt / 2);
+            if (index == 4) y = Math.Min(mapper.Left.Bounds.Bottom - 60, rb + 55);
+            if (index >= 5) y = Math.Max(rt + 150, 900);
             if (index is 2 or 4 or 5 or 6)
             {
                 SetCursorPos(x + dir * 8, y);
@@ -283,7 +285,7 @@ internal static partial class Program
                 y += dy;
                 if (!SetCursorPos(seam + dir * 180, y)) return false;
                 Thread.Sleep(80);
-                int expected = right ? 405 + (int)Math.Round(y / 1.5) : (int)Math.Round((y - 405) * 1.5);
+                int expected = right ? rt + (int)Math.Round(y / 1.5) : (int)Math.Round((y - rt) * 1.5);
                 if (!GetCursorPos(out p) || Math.Abs(p.Y - expected) > 1) return false;
                 coordinator.Invoke(() => drift = coordinator.ActiveDrag is { ProxyActive: true } s
                     ? Math.Abs(s.LastGhostRect.Top - baseline.Top - (right ? 50 : -50)) : double.PositiveInfinity);
@@ -297,10 +299,10 @@ internal static partial class Program
                     long timestamp = Stopwatch.GetTimestamp();
                     if (!SetCursorPos(seam + step * k, p.Y)) return false;
                     // 实际窗口可能从盲区起拖，在 seam-1 就已补偿，不能在 seam 再期待一次补偿。
-                    bool blind = step > 0 && (y < 405 || y >= 1845) && lap == 0;
+                    bool blind = step > 0 && (y < rt || y >= rb) && lap == 0;
                     if (k == (blind ? -1 : step == 1 ? 0 : 1))
                     {
-                        int expectedY = step > 0 ? 405 + (int)Math.Round(p.Y / 1.5) : (int)Math.Round((p.Y - 405) * 1.5);
+                        int expectedY = step > 0 ? rt + (int)Math.Round(p.Y / 1.5) : (int)Math.Round((p.Y - rt) * 1.5);
                         while (GetCursorPos(out var after) && Math.Abs(after.Y - expectedY) > 1 && Stopwatch.GetElapsedTime(timestamp).TotalMilliseconds < 80)
                             Thread.Sleep(1);
                         double ms = Stopwatch.GetElapsedTime(timestamp).TotalMilliseconds;
@@ -332,7 +334,7 @@ internal static partial class Program
         }
         Thread.Sleep(220);
         GetWindowRect(hwnd, out var end);
-        int expectedTop = right ? 405 + (int)Math.Round(y / 1.5) - 20 : (int)Math.Round((y - 405) * 1.5) - 30;
+        int expectedTop = right ? rt + (int)Math.Round(y / 1.5) - 20 : (int)Math.Round((y - rt) * 1.5) - 30;
         double scale = right ? 2.0/3 : 1;
         bool pass = drift <= 1 && Math.Abs(end.Width - (original?.Width ?? 900)*scale) <= 4 && Math.Abs(end.Height - (original?.Height ?? 600)*scale) <= 4
             && Math.Abs((right ? end.Left : end.Right) - seam) <= 16 && Math.Abs(end.Top - expectedTop) <= 8;

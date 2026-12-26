@@ -27,6 +27,10 @@ internal sealed class DragSession
 
     public RECT PrevRawRect { get; set; }
     public nint PrevMonitorHandle { get; set; }
+    public nint InitialMonitorHandle { get; init; }
+    public uint InitialDpi { get; init; }
+    public bool UnarrangedDuringDrag { get; set; }
+    public bool TouchedTopSnapBar { get; set; }
     public POINT PrevCursorPx { get; set; }
     public ScreenSide TrackedCursorSide;
 
@@ -34,11 +38,14 @@ internal sealed class DragSession
     public double GrabRatioY { get; set; }
     public double LockedUnifiedW { get; set; }
     public double LockedUnifiedH { get; set; }
+    public double LockedLogicalW { get; set; }
+    public double LockedLogicalH { get; set; }
     public SIZE NativeSize { get; set; }
 
     public bool ProxyActive { get; set; }
     public UnifiedRect LastGhostRect { get; set; }
     public UnifiedRect LastRenderedGhostRect { get; set; }
+    public byte LastRenderedOpacity { get; set; } = 255;
     public SIZE LastRenderedRawSize { get; set; }
     public long MouseReleasedAtTick64 { get; set; }
     public bool IsSimulatedTest { get; init; }
@@ -282,8 +289,10 @@ internal sealed class DragCoordinator : IDisposable
             ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000) == 0)) return;
 
         bool wasZoomed = IsZoomed(hwnd);
+        bool arranged = IsWindowArranged(hwnd);
         var work = _mapper.FindMonitorForWindow(hwnd).WorkArea;
         bool nearBorder = !wasZoomed && IsPointNearResizeBorder(cursorPx, visRect, marginPx: 10);
+        nint initMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
 
         var session = new DragSession
         {
@@ -291,10 +300,13 @@ internal sealed class DragCoordinator : IDisposable
             Awareness = GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd)),
             WasZoomed = wasZoomed,
             StartedNearBorder = nearBorder,
-            StartedSnapped = (Math.Abs(visRect.Top - work.Top) <= 16 || Math.Abs(visRect.Bottom - work.Bottom) <= 16)
-                && (Math.Abs(visRect.Left - work.Left) <= 16 || Math.Abs(visRect.Right - work.Right) <= 16 || Math.Abs(visRect.Height - work.Height) <= 16),
+            StartedSnapped = arranged || ((Math.Abs(visRect.Top - work.Top) <= 16 || Math.Abs(visRect.Bottom - work.Bottom) <= 16)
+                && (Math.Abs(visRect.Left - work.Left) <= 16 || Math.Abs(visRect.Right - work.Right) <= 16 || Math.Abs(visRect.Height - work.Height) <= 16)),
             PrevRawRect = rawRect,
-            PrevMonitorHandle = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+            PrevMonitorHandle = initMon,
+            InitialMonitorHandle = initMon,
+            InitialDpi = GetDpiForWindow(hwnd),
+            UnarrangedDuringDrag = !arranged,
             PrevCursorPx = cursorPx,
             TrackedCursorSide = _mapper.GetSideForPixelX(cursorPx.X),
             IsSimulatedTest = simulatedTest
@@ -342,6 +354,12 @@ internal sealed class DragCoordinator : IDisposable
         var (uW, uH) = _mapper.WindowSizeToUnified(visRect, srcMon);
         session.LockedUnifiedW = Math.Max(60, uW);
         session.LockedUnifiedH = Math.Max(40, uH);
+        uint winDpi = GetDpiForWindow(session.Hwnd);
+        if (winDpi > 0)
+        {
+            session.LockedLogicalW = visRect.Width * 96.0 / winDpi;
+            session.LockedLogicalH = visRect.Height * 96.0 / winDpi;
+        }
 
         session.GrabRatioX = visRect.Width > 0
             ? Math.Clamp((cursorPx.X - visRect.Left) / (double)visRect.Width, 0.0, 1.0)
@@ -357,11 +375,12 @@ internal sealed class DragCoordinator : IDisposable
         if (s == null || _canvas == null)
             return;
 
-        if (!IsWindow(s.Hwnd))
+        if (!IsWindow(s.Hwnd) || !IsWindowVisible(s.Hwnd))
         {
-            AbortCurrentSession("InvalidWindow");
+            AbortCurrentSession("WindowHiddenOrInvalid");
             return;
         }
+        if (!IsWindowArranged(s.Hwnd)) s.UnarrangedDuringDrag = true;
 
         // 检测 Esc 取消拖动：立即撤除覆盖层并交还系统原生 Esc 复位
         if (!s.IsSimulatedTest && (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0)
@@ -448,8 +467,9 @@ internal sealed class DragCoordinator : IDisposable
                 {
                     if (s.HadUnsnapSizeChange)
                     {
-                        // 跨屏切换也可能同时改变四条边；只有原先贴靠工作区的窗口才需要重新取尺寸。
-                        if (s.StartedSnapped) CaptureAnchor(s, curVis, curCursor);
+                        // 跨屏切换也可能同时改变四条边；贴靠撕下或仍在起点屏（同 DPI）发生的尺寸变化才重新取锚点。
+                        if (s.StartedSnapped || (curMon == s.InitialMonitorHandle && GetDpiForWindow(s.Hwnd) == s.InitialDpi))
+                            CaptureAnchor(s, curVis, curCursor);
                         s.HadUnsnapSizeChange = false;
                     }
                     s.Mode = DragMode.Move;
@@ -539,15 +559,56 @@ internal sealed class DragCoordinator : IDisposable
             return;
         }
 
-        // 已处于替身接管状态：仅在替身坐标或源窗口尺寸(WM_DPICHANGED)变化时提交更新
-        var curRawSize = new SIZE { cx = curRaw.Width, cy = curRaw.Height };
-        if (ghost != s.LastRenderedGhostRect || curRawSize.cx != s.LastRenderedRawSize.cx || curRawSize.cy != s.LastRenderedRawSize.cy)
+        // 已处于替身接管状态：检测贴靠区半透明让位、拖动中逻辑尺寸变化，并按需提交更新
+        bool inSnapZone = !s.IsSimulatedTest && !_mapper.TouchesSeam(ghost, 2.0) && IsInSnapTriggerZone(s, curCursor);
+        if (s.Awareness == DpiAwareness.PerMonitor && !inSnapZone && !IsWindowArranged(s.Hwnd))
         {
-            if (!RenderGhostFrame(s, ghost, curRaw)) AbortCurrentSession("DwmUpdateFailed");
+            var liveMon = _mapper.FindMonitorForWindow(s.Hwnd);
+            uint liveDpi = GetDpiForWindow(s.Hwnd);
+            if (liveDpi == liveMon.DpiX && liveDpi > 0 && curRaw.Left >= liveMon.Bounds.Left && curRaw.Right <= liveMon.Bounds.Right)
+            {
+                GetVisibleRect(s.Hwnd, curRaw, out RECT liveVis);
+                double logW = liveVis.Width * 96.0 / liveDpi;
+                double logH = liveVis.Height * 96.0 / liveDpi;
+                if (s.LockedLogicalW > 0 && (Math.Abs(logW - s.LockedLogicalW) > Math.Max(36, s.LockedLogicalW * 0.15)
+                    || Math.Abs(logH - s.LockedLogicalH) > Math.Max(36, s.LockedLogicalH * 0.15)))
+                {
+                    s.LockedLogicalW = logW;
+                    s.LockedLogicalH = logH;
+                    (s.LockedUnifiedW, s.LockedUnifiedH) = _mapper.WindowSizeToUnified(liveVis, liveMon);
+                    ghost = new UnifiedRect(
+                        uCurX - s.GrabRatioX * s.LockedUnifiedW,
+                        uCurY - s.GrabRatioY * s.LockedUnifiedH,
+                        s.LockedUnifiedW,
+                        s.LockedUnifiedH);
+                    s.LastGhostRect = ghost;
+                }
+            }
+        }
+        byte targetOpacity = inSnapZone ? (byte)105 : (byte)255;
+        var curRawSize = new SIZE { cx = curRaw.Width, cy = curRaw.Height };
+        if (ghost != s.LastRenderedGhostRect || targetOpacity != s.LastRenderedOpacity ||
+            curRawSize.cx != s.LastRenderedRawSize.cx || curRawSize.cy != s.LastRenderedRawSize.cy)
+        {
+            if (!RenderGhostFrame(s, ghost, curRaw, targetOpacity)) AbortCurrentSession("DwmUpdateFailed");
         }
     }
 
-    private bool RenderGhostFrame(DragSession s, UnifiedRect ghost, RECT curRaw)
+    private bool IsInSnapTriggerZone(DragSession s, POINT pt)
+    {
+        var mon = s.TrackedCursorSide == ScreenSide.Left ? _mapper.Left : _mapper.Right;
+        bool atTop = pt.Y <= mon.Bounds.Top + 12;
+        bool atOuterX = (s.TrackedCursorSide == ScreenSide.Left && pt.X <= _mapper.Left.Bounds.Left + 12)
+                        || (s.TrackedCursorSide == ScreenSide.Right && pt.X >= _mapper.Right.Bounds.Right - 12);
+        int centerX = (mon.Bounds.Left + mon.Bounds.Right) / 2;
+        int halfBarW = (int)Math.Round(240 * mon.Scale);
+        int flyoutH = (int)Math.Round(175 * mon.Scale);
+        if (atTop && Math.Abs(pt.X - centerX) <= halfBarW) s.TouchedTopSnapBar = true;
+        else if (pt.Y > mon.Bounds.Top + flyoutH || Math.Abs(pt.X - centerX) > (int)(halfBarW * 1.4)) s.TouchedTopSnapBar = false;
+        return atTop || atOuterX || s.TouchedTopSnapBar;
+    }
+
+    private bool RenderGhostFrame(DragSession s, UnifiedRect ghost, RECT curRaw, byte opacity = 255)
     {
         _mapper.ComputeMonitorSlices(
             ghost,
@@ -562,9 +623,10 @@ internal sealed class DragCoordinator : IDisposable
 
         if (!_canvas!.UpdateSlices(
             hasLeft, leftRect, lFrac0, lFrac1,
-            hasRight, rightRect, rFrac0, rFrac1)) return false;
+            hasRight, rightRect, rFrac0, rFrac1, opacity)) return false;
 
         s.LastRenderedGhostRect = ghost;
+        s.LastRenderedOpacity = opacity;
         FrameSubmitted?.Invoke();
         s.LastRenderedRawSize = new SIZE { cx = curRaw.Width, cy = curRaw.Height };
         return true;
@@ -584,7 +646,7 @@ internal sealed class DragCoordinator : IDisposable
 
         try
         {
-            if (IsWindow(s.Hwnd))
+            if (IsWindow(s.Hwnd) && IsWindowVisible(s.Hwnd))
             {
                 if (!IsZoomed(s.Hwnd) && !IsIconic(s.Hwnd))
                 {
@@ -646,18 +708,31 @@ internal sealed class DragCoordinator : IDisposable
         if (!GetWindowRect(s.Hwnd, out RECT rawBefore)) return;
         GetVisibleRect(s.Hwnd, rawBefore, out RECT visBefore);
 
-        // 若用户在目标屏幕最边缘触发了 Win11 原生分屏贴靠（如窗口高度已被系统自动拉伸为工作区全高），尊重系统贴靠结果
-        double expectedTargetH = s.LockedUnifiedH * (targetSide == ScreenSide.Left ? _mapper.LeftScaleY : _mapper.RightScaleY);
+        // 若用户在目标屏幕触发了 Win11 原生分屏贴靠或 Snap Layouts（含顶中三栏），尊重系统贴靠结果
+        if (s.UnarrangedDuringDrag && IsWindowArranged(s.Hwnd))
+        {
+            Console.WriteLine($"[保留贴靠] IsWindowArranged {DescribeWindow(s.Hwnd)}");
+            return;
+        }
         bool cursorAtSnapEdge = s.PrevCursorPx.X <= _mapper.Left.Bounds.Left + 8
                                 || s.PrevCursorPx.X >= _mapper.Right.Bounds.Right - 8
                                 || s.PrevCursorPx.Y <= targetMon.Bounds.Top + 8;
-        var work = targetMon.WorkArea;
-        bool atCorner = (Math.Abs(visBefore.Top-work.Top) <= 12 || Math.Abs(visBefore.Bottom-work.Bottom) <= 12) &&
-                        (Math.Abs(visBefore.Left-work.Left) <= 12 || Math.Abs(visBefore.Right-work.Right) <= 12);
-        bool snapped = (Math.Abs(visBefore.Height-work.Height) <= 16 || Math.Abs(visBefore.Height-work.Height/2) <= 16) &&
-                       (Math.Abs(visBefore.Width-targetVis.Width) > 40 || Math.Abs(expectedTargetH-visBefore.Height) > 40);
-        if (snapped && (atCorner || (cursorAtSnapEdge && Math.Abs(visBefore.Height-work.Height) <= 16)))
+        var actualMon = _mapper.FindMonitorForWindow(s.Hwnd);
+        var work = actualMon.WorkArea;
+        bool fullWorkH = Math.Abs(visBefore.Top - work.Top) <= 12 && Math.Abs(visBefore.Bottom - work.Bottom) <= 12;
+        bool cornerOrHalf = (Math.Abs(visBefore.Top - work.Top) <= 12 || Math.Abs(visBefore.Bottom - work.Bottom) <= 12)
+                            && (Math.Abs(visBefore.Left - work.Left) <= 12 || Math.Abs(visBefore.Right - work.Right) <= 12)
+                            && (Math.Abs(visBefore.Height - work.Height / 2) <= 20 || Math.Abs(visBefore.Width - work.Width) <= 20);
+        double expW = s.LockedUnifiedW * (actualMon.Handle == _mapper.Left.Handle ? _mapper.LeftScaleX : _mapper.RightScaleX);
+        double expH = s.LockedUnifiedH * (actualMon.Handle == _mapper.Left.Handle ? _mapper.LeftScaleY : _mapper.RightScaleY);
+        bool sizeChangedBySnap = Math.Abs(visBefore.Width - expW) > 36 || Math.Abs(visBefore.Height - expH) > 36;
+        bool cursorNearSnap = s.PrevCursorPx.X <= _mapper.Left.Bounds.Left + 16
+                              || s.PrevCursorPx.X >= _mapper.Right.Bounds.Right - 16
+                              || s.PrevCursorPx.Y <= actualMon.Bounds.Top + (int)Math.Round(180 * actualMon.Scale)
+                              || Math.Abs(s.PrevCursorPx.X - _mapper.SeamPixelX) <= 16;
+        if ((fullWorkH || cornerOrHalf) && sizeChangedBySnap && cursorNearSnap)
         {
+            Console.WriteLine($"[保留贴靠] {DescribeWindow(s.Hwnd)} | {visBefore}");
             return;
         }
 
@@ -696,18 +771,22 @@ internal sealed class DragCoordinator : IDisposable
             return;
         }
 
-        // 第 1 步：先把仍处于 Alpha=1 的真实窗口移到目标显示器内部，确保跨屏时同步触发目标屏 WM_DPICHANGED
+        // 第 1 步：先把仍处于 Alpha=1 的真实窗口完全移入目标显示器内部，确保跨屏时同步触发目标屏 WM_DPICHANGED
         nint prevMon = MonitorFromWindow(s.Hwnd, MONITOR_DEFAULTTONEAREST);
+        int step1X = Math.Clamp(targetVis.Left, targetMon.Bounds.Left,
+            Math.Max(targetMon.Bounds.Left, targetMon.Bounds.Right - Math.Min(rawBefore.Width, targetMon.Bounds.Width)));
+        int step1Y = Math.Clamp(targetVis.Top, targetMon.Bounds.Top,
+            Math.Max(targetMon.Bounds.Top, targetMon.Bounds.Bottom - Math.Min(rawBefore.Height, targetMon.Bounds.Height)));
         SetWindowPos(
             s.Hwnd,
             0,
-            targetVis.Left,
-            targetVis.Top,
+            step1X,
+            step1Y,
             0,
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 
-        if (prevMon != targetMon.Handle)
+        if (prevMon != targetMon.Handle || GetDpiForWindow(s.Hwnd) != targetMon.DpiX)
         {
             DwmFlush();
         }
@@ -753,6 +832,22 @@ internal sealed class DragCoordinator : IDisposable
                 Math.Max(80, finalRawW),
                 Math.Max(50, finalRawH),
                 SWP_NOZORDER | SWP_NOACTIVATE);
+
+            // 若目标应用因 WM_GETMINMAXINFO 最小宽度限制导致右侧/左侧仍探出中缝，重新钳回目标屏内
+            if (_mapper.IsDualMonitor && GetWindowRect(s.Hwnd, out RECT rawPost))
+            {
+                GetVisibleRect(s.Hwnd, rawPost, out RECT visPost);
+                if (targetSide == ScreenSide.Left && visPost.Right > _mapper.Left.Bounds.Right)
+                {
+                    int clampedLeft = Math.Max(_mapper.Left.Bounds.Left, _mapper.Left.Bounds.Right - visPost.Width) - (visPost.Left - rawPost.Left);
+                    SetWindowPos(s.Hwnd, 0, clampedLeft, rawPost.Top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                else if (targetSide == ScreenSide.Right && visPost.Left < _mapper.Right.Bounds.Left)
+                {
+                    int clampedLeft = _mapper.Right.Bounds.Left - (visPost.Left - rawPost.Left);
+                    SetWindowPos(s.Hwnd, 0, clampedLeft, rawPost.Top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
         }
         else
         {
@@ -808,6 +903,9 @@ internal sealed class DragCoordinator : IDisposable
         if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd))
             return false;
 
+        if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
+            return false;
+
         if (_canvas != null && (hwnd == _canvas.LeftCanvasHwnd || hwnd == _canvas.RightCanvasHwnd))
             return false;
 
@@ -829,9 +927,24 @@ internal sealed class DragCoordinator : IDisposable
         if ((style & (nint)WS_CHILD) != 0)
             return false;
 
-        string cls = GetClassNameStr(hwnd);
-        if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or GhostOverlayCanvas.CanvasClassName)
+        nint exStyle = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+        if ((exStyle & (nint)(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)) != 0)
             return false;
+
+        string cls = GetClassNameStr(hwnd);
+        if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd"
+            or "XamlExplorerHostIslandWindow" or "TopLevelWindowForOverflowXamlIsland"
+            or "Windows.UI.Core.CoreWindow" or "MultitaskingViewFrame" or "ForegroundStaging"
+            or GhostOverlayCanvas.CanvasClassName)
+            return false;
+
+        if (!IsZoomed(hwnd) && (style & (nint)WS_CAPTION) == 0 && GetWindowRect(hwnd, out RECT wr))
+        {
+            var mon = _mapper.FindMonitorForWindow(hwnd);
+            if (wr.Left <= mon.Bounds.Left && wr.Top <= mon.Bounds.Top &&
+                wr.Right >= mon.Bounds.Right && wr.Bottom >= mon.Bounds.Bottom)
+                return false;
+        }
 
         return true;
     }

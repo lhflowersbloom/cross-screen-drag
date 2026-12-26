@@ -31,7 +31,8 @@ internal static partial class Program
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         bool selfTest = args.Contains("--self-test", StringComparer.OrdinalIgnoreCase);
         bool inputTest = args.Contains("--input-test");
-        bool tray = !selfTest && !inputTest && !args.Contains("--console") && !args.Contains("--trace");
+        bool tray = args.Contains("--tray", StringComparer.OrdinalIgnoreCase)
+                    || (!selfTest && !inputTest && !args.Contains("--console") && !args.Contains("--trace"));
         bool first = false;
         Mutex? instance = null;
         try { instance = new Mutex(false, selfTest ? null : @"Local\CrossScreenDrag.Desktop.v1", out first); }
@@ -45,6 +46,7 @@ internal static partial class Program
         using var sessionLog = tray ? new SessionLog() : null;
         if (tray)
         {
+            try { Preferences.RefreshStartupPathIfEnabled(); } catch { /* ignore */ }
             Console.SetOut(sessionLog!);
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
@@ -52,7 +54,7 @@ internal static partial class Program
         SafetyGuard.Initialize();
 
         Console.WriteLine("================================================================");
-        Console.WriteLine("  SeamDrag 0.3 · 跨屏拖动");
+        Console.WriteLine("  SeamDrag 0.4 · 跨屏拖动");
         Console.WriteLine("================================================================");
 
         var mapper = MonitorMapper.Detect();
@@ -92,7 +94,7 @@ internal static partial class Program
 
         if (selfTest)
         {
-            if (!mapper.IsDualMonitor || mapper.SeamPixelX != 3840 || mapper.Right.Bounds.Top != 405)
+            if (!mapper.IsDualMonitor || mapper.SeamPixelX != 3840 || mapper.Left.Bounds.Width != 3840 || mapper.Right.Bounds.Width != 2560)
             {
                 Console.WriteLine("自检需要项目所用的 4K + 2K 双屏布局。");
                 return 1;
@@ -103,6 +105,7 @@ internal static partial class Program
             if (!TestRepeatedLanding(mapper, coordinator, DpiAwareness.System, large: true)) code = 2;
             if (!TestCalibration(mapper, coordinator)) code = 2;
             if (!TestPauseAndExclusion(coordinator)) code = 2;
+            if (!TestSnapAndCompatibility(mapper, coordinator)) code = 2;
             if (!TrayApp.SmokeTest(coordinator, mapper)) code = 2;
             SafetyGuard.RestoreAll("SelfTestExit", revertPosition: false);
             return code;
@@ -176,8 +179,10 @@ internal static partial class Program
             coordinator.Invoke(coordinator.OnDragStep);
             Thread.Sleep(250);
 
+            int rt = mapper.Right.Bounds.Top;
+            int expectedWarpY = rt + 420;
             var leftSeamRgb = ReadScreenRgb(3700, 750);  // 左屏替身左半部 (应为红色)
-            var rightSeamRgb = ReadScreenRgb(3950, 895); // 右屏替身右半部 (应为蓝色)
+            var rightSeamRgb = ReadScreenRgb(3950, rt + 490); // 右屏替身右半部 (应为蓝色)
             var realOriginRgb = ReadScreenRgb(2750, 750); // 左屏原窗口位置 (应已隐身，不再是测试红色 RGB(240,40,60))
             bool originHidden = !(realOriginRgb.R > 200 && realOriginRgb.G < 90 && realOriginRgb.B < 100);
             bool leftRed = leftSeamRgb.R > 200 && leftSeamRgb.G < 90 && leftSeamRgb.B < 100;
@@ -185,16 +190,16 @@ internal static partial class Program
             bool seamOk = originHidden && leftRed && rightBlue;
             Console.WriteLine($"  [1. 跨缝期校验] 原位已隐身={originHidden} ({Fmt(realOriginRgb)}) | 左屏4K替身={Fmt(leftSeamRgb)} | 右屏2K替身={Fmt(rightSeamRgb)} -> {(seamOk ? "PASS" : "FAIL")}");
 
-            // 阶段 2：鼠标跨过 X=3840 进入右屏 (3845, 630)，验证鼠标 Y 是否自动补偿到右屏同等物理高度 (~405 + 630/1.5 = 825)
+            // 阶段 2：鼠标跨过 X=3840 进入右屏 (3845, 630)，验证鼠标 Y 是否自动补偿到右屏同等物理高度 (rt + 630/1.5)
             coordinator.TestCursor = new POINT { X = 3845, Y = 630 };
             coordinator.Invoke(coordinator.OnDragStep);
             var warpedCursor = coordinator.TestCursor;
-            bool warpOk = Math.Abs(warpedCursor.Y - 825) <= 3;
-            Console.WriteLine($"  [2. 鼠标跨缝水平补偿] 输入(3845,630) -> 补偿后({warpedCursor.X},{warpedCursor.Y}) (期望 Y≈825) -> {(warpOk ? "PASS" : "FAIL")}");
+            bool warpOk = Math.Abs(warpedCursor.Y - expectedWarpY) <= 3;
+            Console.WriteLine($"  [2. 鼠标跨缝水平补偿] 输入(3845,630) -> 补偿后({warpedCursor.X},{warpedCursor.Y}) (期望 Y≈{expectedWarpY}) -> {(warpOk ? "PASS" : "FAIL")}");
 
             // 阶段 3：测试【正骑在两块屏幕中缝松手】（模拟用户反馈的异常放大场景）
-            // 鼠标在右屏 (3900, 825) 时，窗口中心刚过中缝在右屏，左边缘原本还伸在左屏 -> 应干净贴齐右屏左边缘 X=3840 且宽高保持 ~600x400 绝不爆炸！
-            coordinator.TestCursor = new POINT { X = 3900, Y = 825 };
+            // 鼠标在右屏 (3900, expectedWarpY) 时，窗口中心刚过中缝在右屏，左边缘原本还伸在左屏 -> 应干净贴齐右屏左边缘 X=3840 且宽高保持 ~600x400 绝不爆炸！
+            coordinator.TestCursor = new POINT { X = 3900, Y = expectedWarpY };
             coordinator.Invoke(coordinator.OnDragStep);
             Thread.Sleep(60);
             coordinator.Invoke(() => coordinator.FinalizeSession("SimulatedDropOnSeam"));
@@ -235,7 +240,7 @@ internal static partial class Program
             mapper.ComputeMonitorSlices(ghost,out bool left,out var l,out _,out double a,out bool right,out var r,out double b,out _);
             var landing = mapper.ComputeLandingVisibleRect(ghost);
             bool pass = Math.Abs(unified.Y-420) <= 0.5 && Math.Abs(back.Y-630) <= 1 && left && right &&
-                Math.Abs((b-a)*ghost.Width - 12*MonitorMapper.UnitsPerMm) < 0.01 && l.Top == 630 && r.Top == across.Y &&
+                Math.Abs((b-a)*ghost.Width - 12*mapper.UnitsPerMm) < 0.01 && l.Top == 630 && r.Top == across.Y &&
                 landing.TargetVisibleRect.Top == r.Top && landing.TargetVisibleRect.Left == 3840;
             Console.WriteLine($"[Calibration] {(pass ? "PASS" : "FAIL")}");
             return pass;
@@ -283,13 +288,141 @@ internal static partial class Program
         }
     }
 
+    private static bool TestSnapAndCompatibility(MonitorMapper mapper, DragCoordinator coordinator)
+    {
+        bool overlaySkip = false;
+        using (var overlay = Process.Start(DummyStart("--noactivate"))!)
+        {
+            try
+            {
+                if (overlay.StandardOutput.ReadLine() is string line && line.StartsWith("HWND=0x"))
+                {
+                    var hwnd = (nint)Convert.ToInt64(line[7..], 16);
+                    Thread.Sleep(150);
+                    coordinator.Invoke(() =>
+                    {
+                        coordinator.TestCursor = new POINT { X = 3050, Y = 630 };
+                        coordinator.BeginTrackingWindow(hwnd, true);
+                        overlaySkip = coordinator.ActiveDrag == null;
+                    });
+                }
+            }
+            finally { if (!overlay.HasExited) overlay.Kill(); }
+        }
+
+        bool snapPreserved = false;
+        using (var snapChild = Process.Start(DummyStart())!)
+        {
+            try
+            {
+                if (snapChild.StandardOutput.ReadLine() is string line && line.StartsWith("HWND=0x"))
+                {
+                    var hwnd = (nint)Convert.ToInt64(line[7..], 16);
+                    Thread.Sleep(200);
+                    var origStyle = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+                    var work = mapper.Right.WorkArea;
+                    int snapW = 853;
+                    int snapL = work.Left + 850;
+                    coordinator.Invoke(() =>
+                    {
+                        coordinator.TestCursor = new POINT { X = 3050, Y = 630 };
+                        coordinator.BeginTrackingWindow(hwnd, true);
+                        coordinator.TestCursor = new POINT { X = 3820, Y = 630 };
+                        coordinator.OnDragStep();
+                        // 先跨过中缝使 TrackedCursorSide 切到右屏，再移到顶中 Snap Layouts 栏避免被误当成跨缝 Y 补偿
+                        coordinator.TestCursor = new POINT { X = 3900, Y = mapper.Right.Bounds.Top + 420 };
+                        coordinator.OnDragStep();
+                        coordinator.TestCursor = new POINT { X = (mapper.Right.Bounds.Left + mapper.Right.Bounds.Right) / 2, Y = mapper.Right.Bounds.Top + 40 };
+                        coordinator.OnDragStep();
+                        GetWindowRect(hwnd, out var r0);
+                        DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out RECT v0, Marshal.SizeOf<RECT>());
+                        int insetL = v0.Left - r0.Left, insetT = v0.Top - r0.Top;
+                        int extraW = r0.Width - v0.Width, extraH = r0.Height - v0.Height;
+                        SetWindowPos(hwnd, 0, snapL - insetL, work.Top - insetT, snapW + extraW, work.Height + extraH, SWP_NOZORDER | SWP_NOACTIVATE);
+                        coordinator.FinalizeSession("SimulatedSnapLayout");
+                    });
+                    Thread.Sleep(150);
+                    DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out RECT visAfter, Marshal.SizeOf<RECT>());
+                    snapPreserved = Math.Abs(visAfter.Height - work.Height) <= 16 && Math.Abs(visAfter.Width - snapW) <= 24
+                                    && GetWindowLongPtr(hwnd, GWL_EXSTYLE) == origStyle;
+                }
+            }
+            finally { if (!snapChild.HasExited) snapChild.Kill(); }
+        }
+
+        bool minWidthClamped = false;
+        using (var minChild = Process.Start(DummyStart("--minwidth"))!)
+        {
+            try
+            {
+                if (minChild.StandardOutput.ReadLine() is string line && line.StartsWith("HWND=0x"))
+                {
+                    var hwnd = (nint)Convert.ToInt64(line[7..], 16);
+                    Thread.Sleep(200);
+                    // 先移到右屏 (96 DPI) 再缩到 600x400，避免在左屏 144 DPI 期间被 WM_GETMINMAXINFO 锁成 1100px
+                    int rt = mapper.Right.Bounds.Top;
+                    SetWindowPos(hwnd, 0, 3900, rt + 200, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    Thread.Sleep(80);
+                    SetWindowPos(hwnd, 0, 3900, rt + 200, 600, 400, SWP_NOZORDER | SWP_NOACTIVATE);
+                    Thread.Sleep(100);
+                    coordinator.Invoke(() =>
+                    {
+                        coordinator.TestCursor = new POINT { X = 4200, Y = rt + 230 };
+                        coordinator.BeginTrackingWindow(hwnd, true);
+                        coordinator.TestCursor = new POINT { X = 3810, Y = rt + 230 };
+                        coordinator.OnDragStep();
+                        coordinator.TestCursor = new POINT { X = 3780, Y = rt + 230 };
+                        coordinator.OnDragStep();
+                        coordinator.FinalizeSession("MinWidthClampTest");
+                    });
+                    Thread.Sleep(150);
+                    DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out RECT visAfter, Marshal.SizeOf<RECT>());
+                    minWidthClamped = visAfter.Right <= mapper.Left.Bounds.Right + 2 && visAfter.Width >= 1080;
+                }
+            }
+            finally { if (!minChild.HasExited) minChild.Kill(); }
+        }
+
+        bool hiddenAborted = false;
+        using (var tabChild = Process.Start(DummyStart())!)
+        {
+            try
+            {
+                if (tabChild.StandardOutput.ReadLine() is string line && line.StartsWith("HWND=0x"))
+                {
+                    var hwnd = (nint)Convert.ToInt64(line[7..], 16);
+                    Thread.Sleep(200);
+                    var origStyle = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+                    bool proxyOn = false;
+                    coordinator.Invoke(() =>
+                    {
+                        coordinator.TestCursor = new POINT { X = 3050, Y = 630 };
+                        coordinator.BeginTrackingWindow(hwnd, true);
+                        coordinator.TestCursor = new POINT { X = 3820, Y = 630 };
+                        coordinator.OnDragStep();
+                        proxyOn = coordinator.ActiveDrag?.ProxyActive == true;
+                        ShowWindow(hwnd, SW_HIDE);
+                        coordinator.OnDragStep();
+                        hiddenAborted = proxyOn && coordinator.ActiveDrag == null && GetWindowLongPtr(hwnd, GWL_EXSTYLE) == origStyle;
+                    });
+                }
+            }
+            finally { if (!tabChild.HasExited) tabChild.Kill(); }
+        }
+
+        bool pass = overlaySkip && snapPreserved && minWidthClamped && hiddenAborted;
+        Console.WriteLine($"[Snap & compatibility] overlaySkip={overlaySkip} snapPreserved={snapPreserved} minWidthClamped={minWidthClamped} hiddenAborted={hiddenAborted} -> {(pass ? "PASS" : "FAIL")}");
+        return pass;
+    }
+
     private static bool TestDiagonal(MonitorMapper mapper)
     {
+        int rt = mapper.Right.Bounds.Top;
         bool ok = true;
         foreach (var (x0,y0,x1,y1,expected) in new[] {
-            (3838, 630, 3842, 633, 827), (3900, 900, 3600, 850, 668),
-            (2900, 600, 4900, 750, 905), (3838, 250, 3841, 462, 572),
-            (3837, 250, 3839, 265, 582) })
+            (3838, 630, 3842, 633, rt + 422), (3900, rt + 495, 3600, rt + 445, 668),
+            (2900, 600, 4900, 750, rt + 500), (3838, 250, 3841, rt + 57, rt + 167),
+            (3837, 250, 3839, 265, rt + 177) })
         {
             var side = mapper.GetSideForPixelX(x0);
             var mapped = mapper.WarpCursorAcrossSeamIfNeeded(new POINT { X=x1, Y=y1 },
@@ -303,14 +436,20 @@ internal static partial class Program
     private static bool TestBlindZones(MonitorMapper mapper)
     {
         int seam = mapper.SeamPixelX;
-        bool ok = true;
-        foreach (int y in new[] { 0, 250, 1900, 2159 })
+        int rt = mapper.Right.Bounds.Top;
+        int rb = mapper.Right.Bounds.Bottom;
+        int lb = mapper.Left.Bounds.Bottom;
+        var ys = new List<int>();
+        if (rt > 20) { ys.Add(0); ys.Add(rt / 2); }
+        if (rb < lb - 20) { ys.Add(Math.Min(lb - 1, rb + 55)); ys.Add(lb - 1); }
+        bool ok = ys.Count > 0;
+        foreach (int y in ys)
         {
             var side = ScreenSide.Left;
             var before = new POINT { X = seam - 2, Y = y };
             var wall = new POINT { X = seam - 1, Y = y };
             var mapped = mapper.WarpCursorAcrossSeamIfNeeded(wall, before, ref side, out bool crossed, simulate: true);
-            ok &= crossed && mapped.X == seam && mapped.Y >= 405 && mapped.Y < 1845;
+            ok &= crossed && mapped.X == seam && mapped.Y >= rt && mapped.Y < rb;
             var back = mapper.WarpCursorAcrossSeamIfNeeded(new POINT { X = seam - 1, Y = mapped.Y }, mapped, ref side, out bool returned, simulate: true);
             ok &= returned && side == ScreenSide.Left && Math.Abs(back.Y - y) <= 1;
         }
@@ -321,6 +460,7 @@ internal static partial class Program
     private static bool TestSeamDrift(MonitorMapper mapper)
     {
         int seam = mapper.SeamPixelX;
+        int rt = mapper.Right.Bounds.Top;
         var side = ScreenSide.Left;
         var previous = new POINT { X = seam - 1, Y = 1500 };
         int maxError = 0;
@@ -330,7 +470,7 @@ internal static partial class Program
             var sample = new POINT { X = right ? seam : seam - 1, Y = previous.Y };
             previous = mapper.WarpCursorAcrossSeamIfNeeded(sample, previous, ref side, out bool warped, simulate: true);
             if (!warped || previous.X != sample.X) return false;
-            maxError = Math.Max(maxError, Math.Abs(previous.Y - (right ? 1405 : 1500)));
+            maxError = Math.Max(maxError, Math.Abs(previous.Y - (right ? rt + 1000 : 1500)));
         }
         Console.WriteLine($"  [4. 中缝 1px 往返 50 次] 最大 Y 偏差={maxError}px -> {(maxError <= 1 ? "PASS" : "FAIL")}");
         return maxError <= 1;
@@ -349,15 +489,16 @@ internal static partial class Program
             Thread.Sleep(200);
             GetWindowRect(hwnd, out RECT start);
             bool ok = true;
+            int rt = mapper.Right.Bounds.Top;
             for (int i = 0; i < 5; i++)
             {
                 bool right = i % 2 == 0;
                 GetWindowRect(hwnd, out var r);
                 coordinator.TestCursor = new POINT { X = r.Left + r.Width / 2, Y = r.Top + (right ? 30 : 20) };
                 coordinator.Invoke(() => coordinator.BeginTrackingWindow(hwnd, simulatedTest: true));
-                coordinator.TestCursor = new POINT { X = mapper.SeamPixelX + (right ? -20 : 20), Y = right ? 630 : 825 };
+                coordinator.TestCursor = new POINT { X = mapper.SeamPixelX + (right ? -20 : 20), Y = right ? 630 : rt + 420 };
                 coordinator.Invoke(coordinator.OnDragStep);
-                coordinator.TestCursor = new POINT { X = mapper.SeamPixelX + (right ? 60 : -60), Y = right ? 630 : 825 };
+                coordinator.TestCursor = new POINT { X = mapper.SeamPixelX + (right ? 60 : -60), Y = right ? 630 : rt + 420 };
                 coordinator.Invoke(coordinator.OnDragStep);
                 if (large && i == 0)
                 {
@@ -377,7 +518,7 @@ internal static partial class Program
                 double scale = right ? mapper.RightScaleX / mapper.LeftScaleX : 1;
                 bool pass = Math.Abs(end.Width - start.Width * scale) <= 3 && Math.Abs(end.Height - start.Height * scale) <= 3
                     && Math.Abs((right ? end.Left : end.Right) - mapper.SeamPixelX) <= 16
-                    && Math.Abs(end.Top - (right ? 805 : 600)) <= 8;
+                    && Math.Abs(end.Top - (right ? rt + 400 : 600)) <= 8;
                 Console.WriteLine($"  [{awareness} {i+1}/5] {start} -> {end} {(pass ? "PASS" : "FAIL")}");
                 ok &= pass;
             }
@@ -392,8 +533,17 @@ internal static partial class Program
     private static int RunDummyTargetProcess(nint context)
     {
         if (!SetProcessDpiAwarenessContext(context)) return 1;
+        bool minWidth = Environment.GetCommandLineArgs().Contains("--minwidth");
+        bool noActivate = Environment.GetCommandLineArgs().Contains("--noactivate");
         _dummyWndProc = (hWnd, msg, wParam, lParam) =>
         {
+            if (msg == 0x0024 && minWidth && GetDpiForWindow(hWnd) >= 144)
+            {
+                // WM_GETMINMAXINFO: ptMinTrackSize.x 位于偏移 24 (POINT x,y 在 24,28)
+                // 仅在左屏 (144 DPI) 启用 1100px 最小宽度，使右屏 600px 窗口落到左屏时因 900<1100 探出中缝以验证钳位
+                Marshal.WriteInt32(lParam, 24, 1100);
+                return 0;
+            }
             if (msg == 0x0084)
             {
                 // WM_NCHITTEST：保留右侧边框，供输入测试检查 resize 不会被接管。
@@ -431,7 +581,7 @@ internal static partial class Program
 
         bool large = Environment.GetCommandLineArgs().Contains("--large");
         nint hwnd = CreateWindowExW(
-            WS_EX_TOPMOST,
+            WS_EX_TOPMOST | (noActivate ? WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW : 0),
             DummyClassName,
             "SelfTestResizableDummy",
             WS_POPUP | WS_THICKFRAME | WS_VISIBLE,

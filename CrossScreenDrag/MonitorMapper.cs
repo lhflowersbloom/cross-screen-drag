@@ -41,12 +41,18 @@ internal sealed class MonitorMapper
     public const double UnitWidth = 2560.0;
     public const double UnitHeight = 1440.0;
     public const double SeamUnifiedX = UnitWidth;
-    // 27 英寸 16:9 屏上，每毫米对应的统一坐标单位。正偏移表示右屏实物更低。
-    internal static readonly double UnitsPerMm = Math.Sqrt(UnitWidth * UnitWidth + UnitHeight * UnitHeight) / (27 * 25.4);
+    // 默认按 27 英寸 16:9 屏估算；Refresh() 会优先从 GDI HORZSIZE/VERTSIZE 自动读取实际物理毫米尺寸。
+    internal static readonly double DefaultUnitsPerMm = Math.Sqrt(UnitWidth * UnitWidth + UnitHeight * UnitHeight) / (27 * 25.4);
+    private Preferences _calibration = new();
+    public int PhysicalWidthMm { get; private set; } = 598;
+    public int PhysicalHeightMm { get; private set; } = 336;
+    public double DetectedDiagonalInches => Math.Sqrt(PhysicalWidthMm * PhysicalWidthMm + PhysicalHeightMm * PhysicalHeightMm) / 25.4;
+    public double UnitsPerMm { get; private set; } = DefaultUnitsPerMm;
     public double RightOriginX { get; private set; } = UnitWidth;
     public double RightOriginY { get; private set; }
     public void Calibrate(Preferences settings)
     {
+        _calibration = settings;
         RightOriginX = UnitWidth + settings.GapMm * UnitsPerMm;
         RightOriginY = settings.OffsetMm * UnitsPerMm;
     }
@@ -102,6 +108,31 @@ internal sealed class MonitorMapper
         All = ordered;
         Left = ordered[0];
         Right = ordered.Count >= 2 ? ordered[1] : ordered[0];
+
+        int wMm = 0, hMm = 0;
+        nint hdc = CreateDCW(null, Left.DeviceName, null, 0);
+        if (hdc != 0)
+        {
+            try
+            {
+                wMm = GetDeviceCaps(hdc, HORZSIZE);
+                hMm = GetDeviceCaps(hdc, VERTSIZE);
+            }
+            finally { DeleteDC(hdc); }
+        }
+        if (wMm is >= 200 and <= 2000 && hMm is >= 120 and <= 1200)
+        {
+            PhysicalWidthMm = wMm;
+            PhysicalHeightMm = hMm;
+            UnitsPerMm = UnitWidth / wMm;
+        }
+        else
+        {
+            PhysicalWidthMm = 598;
+            PhysicalHeightMm = 336;
+            UnitsPerMm = DefaultUnitsPerMm;
+        }
+        Calibrate(_calibration);
         return true;
     }
 

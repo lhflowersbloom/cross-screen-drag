@@ -108,7 +108,7 @@ internal sealed class TrayApp : ApplicationContext
             form.Controls.Add(field);
             return field;
         }
-        LabelAt(19, "按两台 27 英寸 16:9 显示器校准，保存后生效。");
+        LabelAt(19, $"已按当前屏幕尺寸（{_mapper.PhysicalWidthMm}×{_mapper.PhysicalHeightMm} mm，约 {_mapper.DetectedDiagonalInches:F1} 英寸）校准，保存后生效。");
         LabelAt(58, "右屏低于左屏（毫米，高于左屏填负数）");
         var offset = Number(54, -60, 60, _settings.OffsetMm);
         LabelAt(97, "两块屏幕发光区域之间的间距（毫米）");
